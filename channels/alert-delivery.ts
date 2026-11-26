@@ -1,5 +1,16 @@
 // What POST /alert does with a parsed Alertmanager payload, apart from HTTP.
 //
+// Each alert takes exactly one path, and the filters run in this order. Order matters: the
+// dedupe goes first so that a second copy never reaches a later filter (a resolve is answered
+// in its thread once, a held alert is held once).
+//   0. remediable (sentinel_class=remediable): the remediator, nothing else sees it;
+//   1. B1 dedupe: a copy of an episode already accepted is dropped;
+//   2. B2 resolves: cancel the held firing alert it ends (B3, logged `flapping`), then answer in
+//      the escalation thread if there is one, else drop; a resolve never reaches the session;
+//   3. B3 flap hold: a firing legacy alert (no sentinel_class label) waits 10 min; sentinel
+//      alerts never wait; the held alerts of one notification are released together by
+//      releaseHeldAlerts, after the hold, through step 4;
+//   4. B4 collapse: whatever is left of the notification is ONE push to the session.
 // Each alert takes exactly one path:
 // - sentinel's remediable alerts go to the remediator (sentinel-remediation.ts), which has its
 //   own per-episode dedupe and never reaches the session;
@@ -16,7 +27,8 @@
 // and annotations, which can, are never logged). Session heartbeats do not come through here
 // and are never logged when they succeed.
 
-import type { AlertDedupe } from "./alert-dedupe.js";
+import { dedupeKey, type AlertDedupe } from "./alert-dedupe.js";
+import { FLAP_HOLD_MS, isHoldable, type FlapHold } from "./alert-hold.js";
 import type { LiveThread, ResolvedReplier } from "./resolved-reply.js";
 import { isRemediable } from "./sentinel-remediation.js";
 
@@ -49,6 +61,8 @@ export interface AlertmanagerPayload {
 
 export interface AlertDeliveryDeps {
   dedupe: AlertDedupe;
+  /** Holds firing legacy alerts, and drops them if they resolve first. */
+  flapHold: FlapHold;
   /** Answers a resolve in its escalation thread, when there is one. */
   resolvedReplier: ResolvedReplier;
   /**
@@ -67,6 +81,10 @@ export interface AlertDeliveryCounts {
   remediable: number;
   failed: number;
   duplicates: number;
+  /** Firing legacy alerts held for the flap hold. */
+  held: number;
+  /** Held alerts dropped because they resolved first. */
+  flapping: number;
   /** Resolves answered in their escalation thread. */
   resolvedReplied: number;
   /** Resolves with no live escalation thread: dropped, the session never sees them. */
@@ -131,7 +149,7 @@ async function pushGroup(
 }
 
 export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDeliveryDeps): Promise<AlertDeliveryResult> {
-  const { dedupe, resolvedReplier, push, remediate, log = (line: string) => console.error(line) } = deps;
+  const { dedupe, flapHold, resolvedReplier, push, remediate, log = (line: string) => console.error(line) } = deps;
 
   // Remediable alerts are handled in code and never reach the session. The Rundeck calls are
   // not awaited: Alertmanager needs no more than receipt, and a retry it made on a slow answer
@@ -143,6 +161,7 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
   // two concurrent requests cannot both pass.
   type Accepted = PushedAlert;
   const toPush: Accepted[] = [];
+  const toHold: Accepted[] = [];
   const resolves: Accepted[] = [];
   let duplicates = 0;
   for (const alert of payload.alerts) {
@@ -162,21 +181,43 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
     if (verdict.kind === "unkeyed") {
       log(`[signoz-webhook] WARNING: pushing an alert that cannot be deduplicated (${verdict.reason}); every copy of it will reach the agent`);
     }
+    // Only a keyed alert is held: an unkeyed one has no identity its resolve could cancel it by
+    if (verdict.kind === "first" && isHoldable(alert)) {
+      toHold.push(accepted);
+      continue;
+    }
     toPush.push(accepted);
   }
+  // Written in the same tick as the claims above, so a restart cannot see a claimed key and no held alert
+  flapHold.hold(
+    toHold.map(({ alert }) => alert),
+    payload.status
+  );
+  if (toHold.length > 0) log(`[signoz-webhook] holding ${toHold.length} legacy alert(s) for ${FLAP_HOLD_MS / 60_000} min; a resolve inside that drops them`);
 
-  // A resolve is answered in its escalation thread when it has one and dropped when it does not.
+  // A resolve first cancels the held firing alert it ends: that alert flapped, and never reaches
+  // the session. It is then answered in its escalation thread when it has one and dropped when
+  // it does not. in its escalation thread when it has one and dropped when it does not.
   // A reply that fails goes to the session instead: the resolution is then never lost, and the
   // agent can post it with its own tools.
   let resolvedReplied = 0;
   let resolvedDropped = 0;
+  let flapping = 0;
   const replies: Array<{ accepted: Accepted; thread: LiveThread }> = [];
   for (const accepted of resolves) {
     const fingerprint = accepted.alert.fingerprint;
-    const thread = typeof fingerprint === "string" && fingerprint.length > 0 ? resolvedReplier.find(fingerprint) : undefined;
+    const keyed = typeof fingerprint === "string" && fingerprint.length > 0;
+    const cancelled = keyed ? flapHold.cancel(fingerprint, accepted.alert.startsAt) : undefined;
+    if (cancelled !== undefined) {
+      flapping++;
+      log(`[signoz-webhook] dropped flapping alert ${describeAlert(accepted.alert, accepted.status)}: it resolved ${seconds(cancelled.heldMs)} into its ${FLAP_HOLD_MS / 60_000} min hold`);
+    }
+    const thread = keyed ? resolvedReplier.find(fingerprint) : undefined;
     if (thread === undefined) {
-      resolvedDropped++;
-      log(`[signoz-webhook] dropped resolved alert ${describeAlert(accepted.alert, accepted.status)}: no live escalation thread`);
+      if (cancelled === undefined) {
+        resolvedDropped++;
+        log(`[signoz-webhook] dropped resolved alert ${describeAlert(accepted.alert, accepted.status)}: no live escalation thread`);
+      }
       continue;
     }
     replies.push({ accepted, thread });
@@ -203,8 +244,31 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
       remediable: remediable.size,
       failed,
       duplicates,
+      held: toHold.length,
+      flapping,
       resolvedReplied,
       resolvedDropped,
     },
   };
+}
+
+/**
+ * Pushes the held alerts of one notification, now that their hold is over, as one message. It
+ * is the flap hold's release callback (alert-hold.ts) and never rejects: an alert that cannot be
+ * pushed is logged and its dedupe key released, so the Alertmanager's next repeat_interval
+ * re-send reaches the session instead of being dropped as a copy of an alert nobody saw.
+ */
+export async function releaseHeldAlerts(
+  alerts: AlertmanagerAlert[],
+  groupStatus: AlertmanagerPayload["status"],
+  deps: Pick<AlertDeliveryDeps, "dedupe" | "push"> & { log?: (line: string) => void }
+): Promise<void> {
+  const log = deps.log ?? ((line: string) => console.error(line));
+  const accepted: PushedAlert[] = alerts.map((alert) => {
+    const status = alert.status ?? groupStatus;
+    const identity = dedupeKey({ fingerprint: alert.fingerprint, status, startsAt: alert.startsAt });
+    return { alert, status, key: "key" in identity ? identity.key : undefined };
+  });
+  log(`[signoz-webhook] releasing ${accepted.length} legacy alert(s) held for ${FLAP_HOLD_MS / 60_000} min`);
+  await pushGroup(accepted, groupStatus, { dedupe: deps.dedupe, push: deps.push, log });
 }

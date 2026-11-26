@@ -500,10 +500,16 @@ Error Database" below).
 ### Step 1: Quick Filter (YOU do this — no tools, just read the alert text)
 
 Some alerts can be dismissed immediately from the meta alone:
-- **Resolved alerts**: Log "Alert X resolved, no action needed." Done.
+- **Resolved alerts**: they no longer reach you. The channel answers a resolve in the alert's
+  escalation thread itself, and drops it when there is none.
 - **Tenant Inactive** with `tenant-test-*` namespace: Known 401 heartbeat issue. Ignore.
-- **Duplicate/flapping**: If you just processed the same fingerprint minutes ago, ignore.
-  Exact duplicates from the second Alertmanager are dropped by the channel before they reach you.
+- **Duplicate/flapping**: the channel pushes one alert once per episode (fingerprint + startsAt),
+  so the second Alertmanager's copy and every repeat_interval re-send are dropped before they
+  reach you. A legacy alert (no `sentinel_class` label) that resolves within 10 minutes of
+  firing never reaches you either; one that is still firing reaches you 10 minutes late.
+  Sentinel journey and hop alerts are never held.
+- **One event, several alerts**: all alerts of one Alertmanager notification arrive as one event
+  (meta `alert_count`, `fingerprints`). Triage each alert in it on its own.
 - **Info severity on dev**: Log briefly, no investigation needed.
 - **A KEDB known issue**: `kedb_match=exact` with `kedb_predicted_action` `ignore` or `log` and
   no security flag in the KEDB block (e.g. `tenant-inactive/tenant-test-401`). Log it with its
@@ -659,8 +665,9 @@ Include ALL of the following:
 5. Your recommendation (what the team should do)
 6. Current impact (is anything down right now?)
 
-### Resolved Alert (no Slack needed)
-Just log internally: "Alert X resolved, no action was needed."
+### Resolved Alert
+Resolved alerts do not reach you (see the quick filter). To close out an escalation you raised,
+call `resolve_escalation`.
 
 ---
 

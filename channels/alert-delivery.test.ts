@@ -12,20 +12,26 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAlertDedupe, DEDUPE_TTL_MS } from "./alert-dedupe.js";
 import type { LiveThread, ResolvedReplier } from "./resolved-reply.js";
-import { deliverAlerts, type AlertmanagerAlert, type AlertmanagerPayload } from "./alert-delivery.js";
+import { createFlapHold, FLAP_HOLD_MS } from "./alert-hold.js";
+import { deliverAlerts, releaseHeldAlerts, type AlertmanagerAlert, type AlertmanagerPayload } from "./alert-delivery.js";
 
 const STARTS_AT = "2026-10-28T08:40:00.123456789Z";
 
 function alert(overrides: Partial<AlertmanagerAlert> = {}): AlertmanagerAlert {
   return {
     status: "firing",
-    labels: { alertname: "High Error Rate", severity: "critical" },
+    labels: { alertname: "High Error Rate", severity: "critical", sentinel_class: "journey" },
     annotations: { summary: "5xx above 5%" },
     startsAt: STARTS_AT,
     endsAt: "0001-01-01T00:00:00Z",
     fingerprint: "a1b2c3d4e5f60718",
     ...overrides,
   };
+}
+
+/** A legacy alert: no sentinel_class label, so the flap hold applies. */
+function legacy(overrides: Partial<AlertmanagerAlert> = {}): AlertmanagerAlert {
+  return alert({ labels: { alertname: "Pod CrashLooping", severity: "warning" }, fingerprint: "legacyfp00000001", ...overrides });
 }
 
 function payload(alerts: AlertmanagerAlert[], from: "am-s" | "am-r"): AlertmanagerPayload {
@@ -44,7 +50,7 @@ function payload(alerts: AlertmanagerAlert[], from: "am-s" | "am-r"): Alertmanag
 /** The live escalation threads the harness knows, by fingerprint. */
 const THREAD: LiveThread = { channel: "C0SRE", threadTs: "1700000000.000100", alertName: "High Error Rate", environment: "prod" };
 
-function harness(options: { failPushes?: number; threads?: Record<string, LiveThread>; failReplies?: number } = {}) {
+function harness(options: { failPushes?: number; threads?: Record<string, LiveThread>; failReplies?: number; holdPath?: string; deferStart?: boolean } = {}) {
   let clock = Date.parse("2026-10-28T09:00:00Z");
   let failuresLeft = options.failPushes ?? 0;
   let replyFailuresLeft = options.failReplies ?? 0;
@@ -55,6 +61,19 @@ function harness(options: { failPushes?: number; threads?: Record<string, LiveTh
   const remediated: AlertmanagerAlert[] = [];
   const logs: string[] = [];
   const dedupe = createAlertDedupe({ now: () => clock });
+  const timers: Array<{ at: number; fn: () => void; cancelled: boolean }> = [];
+  const flapHold = createFlapHold({
+    path: options.holdPath,
+    now: () => clock,
+    log: () => {},
+    schedule: (fn, ms) => {
+      const timer = { at: clock + ms, fn, cancelled: false };
+      timers.push(timer);
+      return () => {
+        timer.cancelled = true;
+      };
+    },
+  });
   const resolvedReplier: ResolvedReplier = {
     find: (fingerprint) => options.threads?.[fingerprint],
     reply: async (thread, a) => {
@@ -67,6 +86,7 @@ function harness(options: { failPushes?: number; threads?: Record<string, LiveTh
   };
   const deps = {
     dedupe,
+    flapHold,
     resolvedReplier,
     push: async (sent: AlertmanagerAlert[] | AlertmanagerAlert) => {
       if (failuresLeft > 0) {
@@ -82,6 +102,8 @@ function harness(options: { failPushes?: number; threads?: Record<string, LiveTh
     },
     log: (line: string) => logs.push(line),
   };
+  const start = () => flapHold.start((alerts, groupStatus) => releaseHeldAlerts(alerts, groupStatus, deps));
+  if (options.deferStart !== true) start();
   return {
     pushed,
     pushes,
@@ -93,6 +115,17 @@ function harness(options: { failPushes?: number; threads?: Record<string, LiveTh
       clock += ms;
     },
     deliver: (body: AlertmanagerPayload) => deliverAlerts(body, deps),
+    flapHold,
+    /** Fires every timer that is due at the current clock, and waits for its release. */
+    runTimers: async () => {
+      for (const timer of timers.filter((t) => !t.cancelled && t.at <= clock)) {
+        timer.cancelled = true;
+        timer.fn();
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+    /** What the process does at startup: restore the held batches, release the due ones. */
+    start,
   };
 }
 
@@ -104,8 +137,8 @@ test("the second Alertmanager's copy 1 s later is not pushed, and is counted", a
   const second = await h.deliver(payload([alert()], "am-r"));
 
   assert.equal(h.pushed.length, 1);
-  assert.deepEqual(first, { httpStatus: 200, counts: { received: 1, pushed: 1, remediable: 0, failed: 0, duplicates: 0, resolvedReplied: 0, resolvedDropped: 0 } });
-  assert.deepEqual(second, { httpStatus: 200, counts: { received: 1, pushed: 0, remediable: 0, failed: 0, duplicates: 1, resolvedReplied: 0, resolvedDropped: 0 } });
+  assert.deepEqual(first, { httpStatus: 200, counts: { received: 1, pushed: 1, remediable: 0, failed: 0, duplicates: 0, held: 0, flapping: 0, resolvedReplied: 0, resolvedDropped: 0 } });
+  assert.deepEqual(second, { httpStatus: 200, counts: { received: 1, pushed: 0, remediable: 0, failed: 0, duplicates: 1, held: 0, flapping: 0, resolvedReplied: 0, resolvedDropped: 0 } });
   assert.deepEqual(h.logs, [
     `[signoz-webhook] pushed alert fingerprint="a1b2c3d4e5f60718" status="firing" startsAt="${STARTS_AT}"`,
     `[signoz-webhook] dropped duplicate alert fingerprint="a1b2c3d4e5f60718" status="firing" startsAt="${STARTS_AT}": first accepted 1 s ago`,
@@ -170,7 +203,7 @@ test("a restart does not re-push: a fresh dedupe on the same file drops the re-s
   const clock = Date.parse("2026-10-28T09:00:00Z");
   const pushedBefore: AlertmanagerAlert[] = [];
   const pushedAfter: AlertmanagerAlert[] = [];
-  const common = { remediate: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} } };
+  const common = { remediate: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
 
   await deliverAlerts(payload([alert()], "am-s"), {
     ...common,
@@ -221,7 +254,7 @@ test("two copies of one alert in a single payload push once", async () => {
   const result = await h.deliver(payload([alert(), alert()], "am-s"));
 
   assert.equal(h.pushed.length, 1);
-  assert.deepEqual(result.counts, { received: 2, pushed: 1, remediable: 0, failed: 0, duplicates: 1, resolvedReplied: 0, resolvedDropped: 0 });
+  assert.deepEqual(result.counts, { received: 2, pushed: 1, remediable: 0, failed: 0, duplicates: 1, held: 0, flapping: 0, resolvedReplied: 0, resolvedDropped: 0 });
 });
 
 test("a failed push is not an acceptance: the other Alertmanager's copy still gets through", async () => {
@@ -232,7 +265,7 @@ test("a failed push is not an acceptance: the other Alertmanager's copy still ge
   const second = await h.deliver(payload([alert()], "am-r"));
 
   assert.equal(first.httpStatus, 207);
-  assert.deepEqual(first.counts, { received: 1, pushed: 0, remediable: 0, failed: 1, duplicates: 0, resolvedReplied: 0, resolvedDropped: 0 });
+  assert.deepEqual(first.counts, { received: 1, pushed: 0, remediable: 0, failed: 1, duplicates: 0, held: 0, flapping: 0, resolvedReplied: 0, resolvedDropped: 0 });
   assert.equal(second.counts.duplicates, 0);
   assert.equal(h.pushed.length, 1);
 });
@@ -246,7 +279,7 @@ test("remediable alerts go to the remediator, keep its own dedupe, and are never
 
   assert.equal(h.remediated.length, 2);
   assert.equal(h.pushed.length, 0);
-  assert.deepEqual(second.counts, { received: 1, pushed: 0, remediable: 1, failed: 0, duplicates: 0, resolvedReplied: 0, resolvedDropped: 0 });
+  assert.deepEqual(second.counts, { received: 1, pushed: 0, remediable: 1, failed: 0, duplicates: 0, held: 0, flapping: 0, resolvedReplied: 0, resolvedDropped: 0 });
 });
 
 test("each pushed alert is logged once with its fingerprint, status and startsAt, and nothing else", async () => {
@@ -254,7 +287,7 @@ test("each pushed alert is logged once with its fingerprint, status and startsAt
   const secretive = alert({
     fingerprint: "ffff000011112222",
     startsAt: "2026-10-28T08:41:00Z",
-    labels: { alertname: "High Error Rate", severity: "critical", db_password: "hunter2" },
+    labels: { alertname: "High Error Rate", severity: "critical", sentinel_class: "hop", db_password: "hunter2" },
     annotations: { summary: "token=abc123" },
   });
 
@@ -322,7 +355,7 @@ test("a resolved alert with no escalation thread does not reach the session", as
   assert.equal(h.replies.length, 0);
   assert.deepEqual(result, {
     httpStatus: 200,
-    counts: { received: 1, pushed: 0, remediable: 0, failed: 0, duplicates: 0, resolvedReplied: 0, resolvedDropped: 1 },
+    counts: { received: 1, pushed: 0, remediable: 0, failed: 0, duplicates: 0, held: 0, flapping: 0, resolvedReplied: 0, resolvedDropped: 1 },
   });
   assert.deepEqual(h.logs, [`[signoz-webhook] dropped resolved alert fingerprint="a1b2c3d4e5f60718" status="resolved" startsAt="${STARTS_AT}": no live escalation thread`]);
 });
@@ -390,7 +423,7 @@ test("in one payload, the firing alert is pushed and the resolved one is answere
 // -- B4: one push per notification, listing only the alerts not yet seen --------------------
 
 function burst(fingerprints: string[]): AlertmanagerAlert[] {
-  return fingerprints.map((fingerprint) => alert({ fingerprint, labels: { alertname: "Falco Suspicious Process", severity: "warning" } }));
+  return fingerprints.map((fingerprint) => alert({ fingerprint, labels: { alertname: "Falco Suspicious Process", severity: "warning", sentinel_class: "hop" } }));
 }
 
 test("a notification of 3 new alerts is one push listing all 3", async () => {
@@ -418,7 +451,7 @@ test("a group of 5 with 3 already seen is one push listing the 2 new ones", asyn
     h.pushes[1].map((a) => a.fingerprint),
     ["n1", "n2"]
   );
-  assert.deepEqual(result.counts, { received: 5, pushed: 2, remediable: 0, failed: 0, duplicates: 3, resolvedReplied: 0, resolvedDropped: 0 });
+  assert.deepEqual(result.counts, { received: 5, pushed: 2, remediable: 0, failed: 0, duplicates: 3, held: 0, flapping: 0, resolvedReplied: 0, resolvedDropped: 0 });
 });
 
 test("a group whose alerts were all seen is not pushed at all", async () => {
@@ -457,4 +490,152 @@ test("resolved alerts in the notification are not listed in the push", async () 
     h.pushes[0].map((a) => a.fingerprint),
     ["n1", "n2"]
   );
+});
+
+// -- B3: the flap hold, for legacy alerts only ----------------------------------------------
+
+const HOLD = FLAP_HOLD_MS;
+
+test("a legacy alert is held, not pushed, when it fires", async () => {
+  const h = harness();
+
+  const result = await h.deliver(payload([legacy()], "am-s"));
+
+  assert.equal(h.pushes.length, 0);
+  assert.equal(result.counts.held, 1);
+  assert.equal(h.flapHold.size(), 1);
+});
+
+test("a legacy alert that resolves inside the hold is dropped as flapping and never reaches the session", async () => {
+  const h = harness();
+
+  await h.deliver(payload([legacy()], "am-s"));
+  h.advance(4 * 60 * 1000);
+  const resolved = await h.deliver(payload([legacy({ ...RESOLVED })], "am-s"));
+  h.advance(HOLD);
+  await h.runTimers();
+
+  assert.equal(h.pushes.length, 0);
+  assert.equal(h.replies.length, 0);
+  assert.equal(h.flapHold.size(), 0);
+  assert.equal(resolved.counts.flapping, 1);
+  assert.equal(resolved.counts.resolvedDropped, 0);
+  assert.ok(h.logs.includes(`[signoz-webhook] dropped flapping alert fingerprint="legacyfp00000001" status="resolved" startsAt="${STARTS_AT}": it resolved 240 s into its 10 min hold`));
+});
+
+test("a legacy alert still firing after the hold is pushed, once, with its notification", async () => {
+  const h = harness();
+
+  await h.deliver(payload([legacy(), legacy({ fingerprint: "legacyfp00000002" })], "am-s"));
+  h.advance(HOLD - 1);
+  await h.runTimers();
+  assert.equal(h.pushes.length, 0);
+  h.advance(1);
+  await h.runTimers();
+
+  assert.equal(h.pushes.length, 1);
+  assert.deepEqual(
+    h.pushes[0].map((a) => a.fingerprint),
+    ["legacyfp00000001", "legacyfp00000002"]
+  );
+  assert.equal(h.flapHold.size(), 0);
+});
+
+test("when one of two held alerts of a notification flaps, the other is still pushed alone after the hold", async () => {
+  const h = harness();
+
+  await h.deliver(payload([legacy(), legacy({ fingerprint: "legacyfp00000002" })], "am-s"));
+  h.advance(60_000);
+  await h.deliver(payload([legacy({ fingerprint: "legacyfp00000002", ...RESOLVED })], "am-s"));
+  h.advance(HOLD);
+  await h.runTimers();
+
+  assert.deepEqual(
+    h.pushes.map((group) => group.map((a) => a.fingerprint)),
+    [["legacyfp00000001"]]
+  );
+});
+
+test("a sentinel_class alert is never held: journeys, hops and any other class are pushed at once", async () => {
+  for (const sentinelClass of ["journey", "hop", "remediable-stage2", ""]) {
+    const h = harness();
+
+    const result = await h.deliver(payload([alert({ labels: { alertname: "Journey down: login", severity: "critical", sentinel_class: sentinelClass } })], "am-s"));
+
+    assert.equal(h.pushes.length, 1, `class "${sentinelClass}" must be pushed at once`);
+    assert.equal(result.counts.held, 0);
+    assert.equal(h.flapHold.size(), 0);
+  }
+});
+
+test("a critical legacy alert is held like any other legacy alert", async () => {
+  const h = harness();
+
+  await h.deliver(payload([legacy({ labels: { alertname: "Pod CrashLooping", severity: "critical" } })], "am-s"));
+
+  assert.equal(h.pushes.length, 0);
+  assert.equal(h.flapHold.size(), 1);
+});
+
+test("the other Alertmanager's copy of a held alert is a duplicate, not a second hold", async () => {
+  const h = harness();
+
+  await h.deliver(payload([legacy()], "am-s"));
+  h.advance(30_000);
+  const second = await h.deliver(payload([legacy()], "am-r"));
+
+  assert.equal(second.counts.duplicates, 1);
+  assert.equal(h.flapHold.size(), 1);
+});
+
+test("a legacy alert that cannot be keyed is pushed at once: its resolve could never cancel a hold", async () => {
+  const h = harness();
+
+  await h.deliver(payload([legacy({ fingerprint: "" })], "am-s"));
+
+  assert.equal(h.pushes.length, 1);
+  assert.equal(h.flapHold.size(), 0);
+});
+
+test("a held alert survives a restart: the batch is restored, still flaps, and is otherwise pushed on time", async () => {
+  const holdPath = join(mkdtempSync(join(tmpdir(), "alert-held-")), "alert-held.json");
+  const before = harness({ holdPath });
+  await before.deliver(payload([legacy()], "am-s"));
+
+  // The nightly restart: new process, same files. The held alert must not be lost.
+  const after = harness({ holdPath, deferStart: true });
+  after.start();
+  assert.equal(after.flapHold.size(), 1);
+  after.advance(HOLD);
+  await after.runTimers();
+
+  assert.equal(after.pushes.length, 1);
+  assert.equal(after.pushes[0][0].fingerprint, "legacyfp00000001");
+});
+
+test("a held alert that resolves after a restart is still dropped as flapping", async () => {
+  const holdPath = join(mkdtempSync(join(tmpdir(), "alert-held-")), "alert-held.json");
+  await harness({ holdPath }).deliver(payload([legacy()], "am-s"));
+
+  const after = harness({ holdPath, deferStart: true });
+  after.start();
+  const resolved = await after.deliver(payload([legacy({ ...RESOLVED })], "am-s"));
+  after.advance(HOLD);
+  await after.runTimers();
+
+  assert.equal(resolved.counts.flapping, 1);
+  assert.equal(after.pushes.length, 0);
+});
+
+test("a held alert whose push fails after the hold releases its key, so the next repeat is not dropped as a copy", async () => {
+  const h = harness({ failPushes: 1 });
+
+  await h.deliver(payload([legacy()], "am-s"));
+  h.advance(HOLD);
+  await h.runTimers();
+  const repeat = await h.deliver(payload([legacy()], "am-s"));
+
+  assert.ok(h.logs.some((line) => line.includes("could not push alert")));
+  assert.equal(repeat.counts.duplicates, 0);
+  assert.equal(h.flapHold.size(), 1);
 });

@@ -4,7 +4,9 @@
 // and pushes them into the Claude Code SRE agent session.
 //
 // SigNoz sends Alertmanager-compatible webhook payloads when alerts fire/resolve.
-// This channel parses those payloads and pushes each alert as a separate event.
+// This channel parses those payloads and pushes the alerts of one notification as one event,
+// after the filters of alert-delivery.ts (one push per episode, no resolves, a flap hold for
+// legacy alerts).
 //
 // Architecture:
 //   SigNoz cloud / sentinel AM-S / AM-R → POST /alert → this server → Claude Code session
@@ -14,11 +16,13 @@
 // Sentinel's stage-1 `remediable` alerts (sentinel_class=remediable) never reach the session:
 // this server runs the Rundeck job they name itself, deterministically (sentinel-remediation.ts).
 // Both sentinel Alertmanagers deliver every alert; the second copy is dropped here
-// (alert-dedupe.ts). A heartbeat round trip through the session proves it still answers
+// (alert-dedupe.ts), and so is every repeat_interval re-send of an episode. A heartbeat round trip through the session proves it still answers
 // (session-heartbeat.ts).
 //
 // A resolved alert never reaches the session either: when its fingerprint has a live escalation
-// thread the channel answers there itself, otherwise it drops it (resolved-reply.ts).
+// thread the channel answers there itself, otherwise it drops it (resolved-reply.ts). A legacy
+// alert (no sentinel_class) waits 10 min and is dropped if it resolves first (alert-hold.ts);
+// sentinel alerts are never held.
 //
 // Every pushed alert is matched against the KEDB (kedb-index.ts) and goes out as its payload,
 // labelled untrusted, followed by the matched entry, labelled trusted (alert-format.ts). Its raw
@@ -34,7 +38,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { createAlertDedupe } from "./alert-dedupe.js";
-import { deliverAlerts, type AlertmanagerPayload } from "./alert-delivery.js";
+import { deliverAlerts, releaseHeldAlerts, type AlertmanagerAlert, type AlertmanagerPayload } from "./alert-delivery.js";
+import { createFlapHold } from "./alert-hold.js";
 import { composeGroupEvent } from "./alert-format.js";
 import { createEscalationStore } from "./escalation-store.js";
 import { createResolvedReplier } from "./resolved-reply.js";
@@ -215,6 +220,28 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
 
 await mcp.connect(new StdioServerTransport());
 
+// One session message for the alerts of one notification. Never fails on its own account:
+// retain() and lookup() never reject, and retain() is not awaited.
+async function pushToSession(alerts: AlertmanagerAlert[], groupStatus: AlertmanagerPayload["status"]): Promise<void> {
+  const items = await Promise.all(
+    alerts.map(async (alert) => {
+      void alertPayloads.retain(alert, groupStatus);
+      return { alert, kedb: await kedb.lookup(alert) };
+    })
+  );
+  const event = composeGroupEvent(items, groupStatus);
+  await withTimeout(
+    mcp.notification({ method: "notifications/claude/channel", params: { content: event.content, meta: event.meta } }),
+    AGENT_NOTIFY_TIMEOUT_MS,
+    "agent notification"
+  );
+}
+
+// Legacy alerts wait before they reach the session (alert-hold.ts). Started once the session
+// connection is up, since a batch that came due during a restart is released at once.
+const flapHold = createFlapHold({ path: join(DATA_DIR, "alert-held.json") });
+flapHold.start((alerts, groupStatus) => releaseHeldAlerts(alerts, groupStatus, { dedupe: alertDedupe, push: pushToSession }));
+
 // -- HTTP helpers for Node.js -------------------------------------------------
 
 function errorMessage(err: unknown): string {
@@ -278,26 +305,13 @@ const httpServer = createServer(async (req, res) => {
 
   const { httpStatus, counts } = await deliverAlerts(payload, {
     dedupe: alertDedupe,
+    flapHold,
     resolvedReplier,
     // handle() never rejects; the catch is the last line of defence
     remediate: (alert) => {
       remediator.handle(alert).catch((err: unknown) => console.error(`[signoz-webhook] remediation failed unexpectedly: ${errorMessage(err)}`));
     },
-    push: async (alerts, groupStatus) => {
-      // Neither can fail the push: retain() and lookup() never reject, and retain() is not awaited.
-      const items = await Promise.all(
-        alerts.map(async (alert) => {
-          void alertPayloads.retain(alert, groupStatus);
-          return { alert, kedb: await kedb.lookup(alert) };
-        })
-      );
-      const event = composeGroupEvent(items, groupStatus);
-      await withTimeout(
-        mcp.notification({ method: "notifications/claude/channel", params: { content: event.content, meta: event.meta } }),
-        AGENT_NOTIFY_TIMEOUT_MS,
-        "agent notification"
-      );
-    },
+    push: pushToSession,
   });
 
   respond(res, httpStatus, JSON.stringify(counts), "application/json");
