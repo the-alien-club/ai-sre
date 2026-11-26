@@ -7,7 +7,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createAlertDedupe, DEDUPE_WINDOW_MS } from "./alert-dedupe.js";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createAlertDedupe, DEDUPE_TTL_MS } from "./alert-dedupe.js";
 import { deliverAlerts, type AlertmanagerAlert, type AlertmanagerPayload } from "./alert-delivery.js";
 
 const STARTS_AT = "2026-10-28T08:40:00.123456789Z";
@@ -101,26 +104,69 @@ test("a resolve of the same fingerprint and startsAt is not swallowed by its fir
   assert.equal(resolved.counts.duplicates, 0);
 });
 
-test("the same delivery 11 min later is pushed again, as a re-notification", async () => {
+test("a repeat_interval re-send of a still-firing alert, hours later, is not pushed again", async () => {
   const h = harness();
 
   await h.deliver(payload([alert()], "am-s"));
-  h.advance(11 * 60 * 1000);
+  h.advance(4 * 60 * 60 * 1000);
+  const repeat = await h.deliver(payload([alert()], "am-s"));
+  h.advance(5 * 24 * 60 * 60 * 1000);
   const later = await h.deliver(payload([alert()], "am-r"));
 
-  assert.equal(h.pushed.length, 2);
-  assert.equal(later.counts.duplicates, 0);
+  assert.equal(h.pushed.length, 1);
+  assert.equal(repeat.counts.duplicates, 1);
+  assert.equal(later.counts.duplicates, 1);
 });
 
-test("a copy just inside the window is still a duplicate", async () => {
+test("a copy just inside the ttl is still a duplicate, and one past it is pushed again", async () => {
   const h = harness();
 
   await h.deliver(payload([alert()], "am-s"));
-  h.advance(DEDUPE_WINDOW_MS - 1);
-  const second = await h.deliver(payload([alert()], "am-r"));
+  h.advance(DEDUPE_TTL_MS - 1);
+  const inside = await h.deliver(payload([alert()], "am-r"));
+  h.advance(1);
+  const past = await h.deliver(payload([alert()], "am-r"));
 
-  assert.equal(second.counts.duplicates, 1);
-  assert.equal(h.pushed.length, 1);
+  assert.equal(inside.counts.duplicates, 1);
+  assert.equal(past.counts.duplicates, 0);
+  assert.equal(h.pushed.length, 2);
+});
+
+test("after a resolve, a new episode of the same alert (new startsAt) is pushed", async () => {
+  const h = harness();
+
+  await h.deliver(payload([alert()], "am-s"));
+  h.advance(60_000);
+  await h.deliver(payload([alert({ status: "resolved", endsAt: "2026-10-28T09:01:00Z" })], "am-s"));
+  h.advance(60_000);
+  const again = await h.deliver(payload([alert({ startsAt: "2026-10-28T09:02:00Z" })], "am-s"));
+
+  assert.equal(again.counts.duplicates, 0);
+  assert.equal(h.pushed.filter((a) => a.status === "firing").length, 2);
+});
+
+test("a restart does not re-push: a fresh dedupe on the same file drops the re-sent firing alert", async () => {
+  const path = join(mkdtempSync(join(tmpdir(), "alert-delivery-")), "alert-dedupe.json");
+  const clock = Date.parse("2026-10-28T09:00:00Z");
+  const pushedBefore: AlertmanagerAlert[] = [];
+  const pushedAfter: AlertmanagerAlert[] = [];
+  const common = { remediate: () => {}, log: () => {} };
+
+  await deliverAlerts(payload([alert()], "am-s"), {
+    ...common,
+    dedupe: createAlertDedupe({ path, now: () => clock }),
+    push: async (a) => void pushedBefore.push(a),
+  });
+  // The nightly restart: a new process, a new dedupe, the same file
+  const after = await deliverAlerts(payload([alert()], "am-s"), {
+    ...common,
+    dedupe: createAlertDedupe({ path, now: () => clock + 6 * 60 * 60 * 1000 }),
+    push: async (a) => void pushedAfter.push(a),
+  });
+
+  assert.equal(pushedBefore.length, 1);
+  assert.equal(pushedAfter.length, 0);
+  assert.equal(after.counts.duplicates, 1);
 });
 
 test("an alert with an empty fingerprint is pushed on every delivery, warned about, and not recorded", async () => {

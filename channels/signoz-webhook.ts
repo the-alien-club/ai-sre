@@ -78,7 +78,8 @@ const remediator = createRemediator({
   persist: () => remediationStore.save(remediationRecords),
 });
 
-const alertDedupe = createAlertDedupe();
+// Held keys persist: the nightly restart must not re-push every still-firing alert
+const alertDedupe = createAlertDedupe({ path: join(DATA_DIR, "alert-dedupe.json") });
 const readWatchdogRestarts = createWatchdogRestartsReader({ path: WATCHDOG_LAST_RESTART_PATH });
 const kedb = createKedbLookup({ dir: KEDB_DIR, timeoutMs: KEDB_LOOKUP_TIMEOUT_MS });
 const alertPayloads = createAlertPayloadStore({ dir: join(DATA_DIR, "alert-payloads") });
@@ -121,7 +122,7 @@ Sentinel's stage-1 alerts labelled sentinel_class="remediable" never reach you: 
 they name itself, and the job reports to #alerts-ops. If it does not fix the problem, sentinel's stage 2 alert
 ("Hop down: ...") follows as an ordinary ticket. Do not run or re-run sentinel Rundeck jobs yourself.
 
-Both of sentinel's Alertmanagers deliver every alert; exact duplicates are dropped by this channel before they reach you.
+Both of sentinel's Alertmanagers deliver every alert, and each re-sends a still-firing alert every repeat_interval; this channel pushes one alert once per episode (fingerprint + startsAt) and drops every copy of it until it resolves.
 
 Heartbeats: an event whose content is "heartbeat <nonce>" (meta kind="heartbeat") is not an alert. Immediately call the
 ${HEARTBEAT_ACK_TOOL} tool with that nonce: no sub-agent, no investigation, no Slack message, nothing else. It is how the
