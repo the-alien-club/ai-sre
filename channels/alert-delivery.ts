@@ -3,8 +3,10 @@
 // Each alert takes exactly one path:
 // - sentinel's remediable alerts go to the remediator (sentinel-remediation.ts), which has its
 //   own per-episode dedupe and never reaches the session;
-// - an exact duplicate of an alert accepted in the last window (alert-dedupe.ts), which is the
-//   second Alertmanager's copy, is counted and dropped;
+// - a copy of an alert already accepted (alert-dedupe.ts): the second Alertmanager's, or a
+//   repeat_interval re-send of the same episode, is counted and dropped;
+// - a resolved alert never reaches the session (resolved-reply.ts): when its fingerprint has a
+//   live escalation thread it is answered there in code, otherwise it is dropped;
 // - everything else is pushed to the session.
 //
 // Each dropped duplicate and each pushed alert is one log line naming the alert's
@@ -14,6 +16,7 @@
 // and are never logged when they succeed.
 
 import type { AlertDedupe } from "./alert-dedupe.js";
+import type { LiveThread, ResolvedReplier } from "./resolved-reply.js";
 import { isRemediable } from "./sentinel-remediation.js";
 
 // -- Types for Alertmanager-compatible webhook payload ------------------------
@@ -45,6 +48,8 @@ export interface AlertmanagerPayload {
 
 export interface AlertDeliveryDeps {
   dedupe: AlertDedupe;
+  /** Answers a resolve in its escalation thread, when there is one. */
+  resolvedReplier: ResolvedReplier;
   /** Pushes one alert to the session. Bounded by the caller; rejects when the push failed. */
   push: (alert: AlertmanagerAlert, groupStatus: AlertmanagerPayload["status"]) => Promise<void>;
   /** Hands one remediable alert to the remediator. Must not throw; the work is not awaited. */
@@ -58,6 +63,10 @@ export interface AlertDeliveryCounts {
   remediable: number;
   failed: number;
   duplicates: number;
+  /** Resolves answered in their escalation thread. */
+  resolvedReplied: number;
+  /** Resolves with no live escalation thread: dropped, the session never sees them. */
+  resolvedDropped: number;
 }
 
 export interface AlertDeliveryResult {
@@ -84,7 +93,7 @@ function describeAlert(alert: Pick<AlertmanagerAlert, "fingerprint" | "startsAt"
 }
 
 export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDeliveryDeps): Promise<AlertDeliveryResult> {
-  const { dedupe, push, remediate, log = (line: string) => console.error(line) } = deps;
+  const { dedupe, resolvedReplier, push, remediate, log = (line: string) => console.error(line) } = deps;
 
   // Remediable alerts are handled in code and never reach the session. The Rundeck calls are
   // not awaited: Alertmanager needs no more than receipt, and a retry it made on a slow answer
@@ -94,7 +103,9 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
 
   // Claimed synchronously, before any push is awaited, so two copies in one payload or in
   // two concurrent requests cannot both pass.
-  const toPush: Array<{ alert: AlertmanagerAlert; status: AlertmanagerAlert["status"]; key: string | undefined }> = [];
+  type Accepted = { alert: AlertmanagerAlert; status: AlertmanagerAlert["status"]; key: string | undefined };
+  const toPush: Accepted[] = [];
+  const resolves: Accepted[] = [];
   let duplicates = 0;
   for (const alert of payload.alerts) {
     if (remediable.has(alert)) continue;
@@ -105,13 +116,44 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
       log(`[signoz-webhook] dropped duplicate alert ${describeAlert(alert, status)}: first accepted ${seconds(verdict.ageMs)} ago`);
       continue;
     }
-    if (verdict.kind === "unkeyed") {
-      log(`[signoz-webhook] WARNING: pushing an alert that cannot be deduplicated (${verdict.reason}); every copy of it will reach the agent`);
-      toPush.push({ alert, status, key: undefined });
+    const accepted: Accepted = { alert, status, key: verdict.kind === "first" ? verdict.key : undefined };
+    if (status === "resolved") {
+      resolves.push(accepted);
       continue;
     }
-    toPush.push({ alert, status, key: verdict.key });
+    if (verdict.kind === "unkeyed") {
+      log(`[signoz-webhook] WARNING: pushing an alert that cannot be deduplicated (${verdict.reason}); every copy of it will reach the agent`);
+    }
+    toPush.push(accepted);
   }
+
+  // A resolve is answered in its escalation thread when it has one and dropped when it does not.
+  // A reply that fails goes to the session instead: the resolution is then never lost, and the
+  // agent can post it with its own tools.
+  let resolvedReplied = 0;
+  let resolvedDropped = 0;
+  const replies: Array<{ accepted: Accepted; thread: LiveThread }> = [];
+  for (const accepted of resolves) {
+    const fingerprint = accepted.alert.fingerprint;
+    const thread = typeof fingerprint === "string" && fingerprint.length > 0 ? resolvedReplier.find(fingerprint) : undefined;
+    if (thread === undefined) {
+      resolvedDropped++;
+      log(`[signoz-webhook] dropped resolved alert ${describeAlert(accepted.alert, accepted.status)}: no live escalation thread`);
+      continue;
+    }
+    replies.push({ accepted, thread });
+  }
+  const replyResults = await Promise.allSettled(replies.map(({ accepted, thread }) => resolvedReplier.reply(thread, accepted.alert)));
+  replyResults.forEach((result, index) => {
+    const { accepted, thread } = replies[index];
+    if (result.status === "fulfilled") {
+      resolvedReplied++;
+      log(`[signoz-webhook] answered resolved alert ${describeAlert(accepted.alert, accepted.status)} in its escalation thread ${JSON.stringify(thread.threadTs)}`);
+      return;
+    }
+    log(`[signoz-webhook] could not answer resolved alert ${describeAlert(accepted.alert, accepted.status)} in its escalation thread, pushing it to the agent: ${errorMessage(result.reason)}`);
+    toPush.push(accepted);
+  });
 
   const results = await Promise.allSettled(toPush.map(({ alert }) => push(alert, payload.status)));
 
@@ -136,6 +178,8 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
       remediable: remediable.size,
       failed,
       duplicates,
+      resolvedReplied,
+      resolvedDropped,
     },
   };
 }

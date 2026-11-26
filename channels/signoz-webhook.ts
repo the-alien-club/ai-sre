@@ -17,6 +17,9 @@
 // (alert-dedupe.ts). A heartbeat round trip through the session proves it still answers
 // (session-heartbeat.ts).
 //
+// A resolved alert never reaches the session either: when its fingerprint has a live escalation
+// thread the channel answers there itself, otherwise it drops it (resolved-reply.ts).
+//
 // Every pushed alert is matched against the KEDB (kedb-index.ts) and goes out as its payload,
 // labelled untrusted, followed by the matched entry, labelled trusted (alert-format.ts). Its raw
 // payload is kept for 7 days (alert-payload-store.ts).
@@ -33,6 +36,9 @@ import { z } from "zod";
 import { createAlertDedupe } from "./alert-dedupe.js";
 import { deliverAlerts, type AlertmanagerPayload } from "./alert-delivery.js";
 import { composeAlertEvent } from "./alert-format.js";
+import { createEscalationStore } from "./escalation-store.js";
+import { createResolvedReplier } from "./resolved-reply.js";
+import { createSlackPostClient, createSlackPoster, type SlackPoster } from "./slack-poster.js";
 import { createAlertPayloadStore } from "./alert-payload-store.js";
 import { requireLoopbackHost } from "./bind-address.js";
 import { createKedbLookup, DEFAULT_KEDB_DIR } from "./kedb-index.js";
@@ -66,6 +72,7 @@ const KEDB_DIR = process.env.SRE_KEDB_DIR ?? DEFAULT_KEDB_DIR;
 // returns as soon as Rundeck has queued the execution; the job itself runs for up to 30 min.
 const RUNDECK_TIMEOUT_MS = 10 * 1000;
 const AGENT_NOTIFY_TIMEOUT_MS = 10 * 1000;
+const SLACK_TIMEOUT_MS = 20 * 1000;
 // A KEDB lookup is two file reads, plus a reload of a few dozen small files when HEAD moved
 const KEDB_LOOKUP_TIMEOUT_MS = 2 * 1000;
 
@@ -80,6 +87,23 @@ const remediator = createRemediator({
 
 // Held keys persist: the nightly restart must not re-push every still-firing alert
 const alertDedupe = createAlertDedupe({ path: join(DATA_DIR, "alert-dedupe.json") });
+
+// Resolved alerts are answered in their escalation thread (resolved-reply.ts): the escalations are
+// the file slack-sre.ts writes, and the post is the same bot's. Without the token the channel still
+// serves: a resolve whose thread cannot be answered goes to the session instead.
+const SLACK_BOT_TOKEN = process.env.SLACK_BOT_TOKEN?.trim();
+const slackPoster: SlackPoster =
+  SLACK_BOT_TOKEN === undefined || SLACK_BOT_TOKEN === ""
+    ? {
+        post: () => Promise.reject(new Error("SLACK_BOT_TOKEN is not set")),
+        findRecent: () => Promise.reject(new Error("SLACK_BOT_TOKEN is not set")),
+      }
+    : createSlackPoster(createSlackPostClient(SLACK_BOT_TOKEN, SLACK_TIMEOUT_MS), SLACK_TIMEOUT_MS);
+if (SLACK_BOT_TOKEN === undefined || SLACK_BOT_TOKEN === "") {
+  console.error("[signoz-webhook] ERROR: SLACK_BOT_TOKEN is not set: resolves of escalated alerts cannot be answered in their thread and go to the agent instead");
+}
+const escalationStore = createEscalationStore({ path: join(DATA_DIR, "slack-escalations.json") });
+const resolvedReplier = createResolvedReplier({ loadEscalations: () => escalationStore.load(), poster: slackPoster });
 const readWatchdogRestarts = createWatchdogRestartsReader({ path: WATCHDOG_LAST_RESTART_PATH });
 const kedb = createKedbLookup({ dir: KEDB_DIR, timeoutMs: KEDB_LOOKUP_TIMEOUT_MS });
 const alertPayloads = createAlertPayloadStore({ dir: join(DATA_DIR, "alert-payloads") });
@@ -128,7 +152,8 @@ Heartbeats: an event whose content is "heartbeat <nonce>" (meta kind="heartbeat"
 ${HEARTBEAT_ACK_TOOL} tool with that nonce: no sub-agent, no investigation, no Slack message, nothing else. It is how the
 platform knows you are responsive; if you do not answer, you are restarted.
 
-For "resolved" alerts: acknowledge them, note the resolution, no action needed unless the same alert keeps flapping.
+Resolved alerts do not reach you: this channel answers a resolve in the alert's escalation thread itself when it
+has one, and drops it otherwise. To close out an escalation you raised, call resolve_escalation as before.
 
 Severity-based behavior:
 - dev cluster alerts: investigate, fix if obvious, single summary message
@@ -248,6 +273,7 @@ const httpServer = createServer(async (req, res) => {
 
   const { httpStatus, counts } = await deliverAlerts(payload, {
     dedupe: alertDedupe,
+    resolvedReplier,
     // handle() never rejects; the catch is the last line of defence
     remediate: (alert) => {
       remediator.handle(alert).catch((err: unknown) => console.error(`[signoz-webhook] remediation failed unexpectedly: ${errorMessage(err)}`));

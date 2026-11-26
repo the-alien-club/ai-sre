@@ -11,6 +11,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAlertDedupe, DEDUPE_TTL_MS } from "./alert-dedupe.js";
+import type { LiveThread, ResolvedReplier } from "./resolved-reply.js";
 import { deliverAlerts, type AlertmanagerAlert, type AlertmanagerPayload } from "./alert-delivery.js";
 
 const STARTS_AT = "2026-10-28T08:40:00.123456789Z";
@@ -40,15 +41,31 @@ function payload(alerts: AlertmanagerAlert[], from: "am-s" | "am-r"): Alertmanag
   };
 }
 
-function harness(options: { failPushes?: number } = {}) {
+/** The live escalation threads the harness knows, by fingerprint. */
+const THREAD: LiveThread = { channel: "C0SRE", threadTs: "1700000000.000100", alertName: "High Error Rate", environment: "prod" };
+
+function harness(options: { failPushes?: number; threads?: Record<string, LiveThread>; failReplies?: number } = {}) {
   let clock = Date.parse("2026-10-28T09:00:00Z");
   let failuresLeft = options.failPushes ?? 0;
+  let replyFailuresLeft = options.failReplies ?? 0;
+  const replies: Array<{ thread: LiveThread; alert: AlertmanagerAlert }> = [];
   const pushed: AlertmanagerAlert[] = [];
   const remediated: AlertmanagerAlert[] = [];
   const logs: string[] = [];
   const dedupe = createAlertDedupe({ now: () => clock });
+  const resolvedReplier: ResolvedReplier = {
+    find: (fingerprint) => options.threads?.[fingerprint],
+    reply: async (thread, a) => {
+      if (replyFailuresLeft > 0) {
+        replyFailuresLeft--;
+        throw new Error("slack chat.postMessage refused: channel_not_found");
+      }
+      replies.push({ thread, alert: a });
+    },
+  };
   const deps = {
     dedupe,
+    resolvedReplier,
     push: async (a: AlertmanagerAlert) => {
       if (failuresLeft > 0) {
         failuresLeft--;
@@ -63,6 +80,7 @@ function harness(options: { failPushes?: number } = {}) {
   };
   return {
     pushed,
+    replies,
     remediated,
     logs,
     dedupe,
@@ -81,27 +99,24 @@ test("the second Alertmanager's copy 1 s later is not pushed, and is counted", a
   const second = await h.deliver(payload([alert()], "am-r"));
 
   assert.equal(h.pushed.length, 1);
-  assert.deepEqual(first, { httpStatus: 200, counts: { received: 1, pushed: 1, remediable: 0, failed: 0, duplicates: 0 } });
-  assert.deepEqual(second, { httpStatus: 200, counts: { received: 1, pushed: 0, remediable: 0, failed: 0, duplicates: 1 } });
+  assert.deepEqual(first, { httpStatus: 200, counts: { received: 1, pushed: 1, remediable: 0, failed: 0, duplicates: 0, resolvedReplied: 0, resolvedDropped: 0 } });
+  assert.deepEqual(second, { httpStatus: 200, counts: { received: 1, pushed: 0, remediable: 0, failed: 0, duplicates: 1, resolvedReplied: 0, resolvedDropped: 0 } });
   assert.deepEqual(h.logs, [
     `[signoz-webhook] pushed alert fingerprint="a1b2c3d4e5f60718" status="firing" startsAt="${STARTS_AT}"`,
     `[signoz-webhook] dropped duplicate alert fingerprint="a1b2c3d4e5f60718" status="firing" startsAt="${STARTS_AT}": first accepted 1 s ago`,
   ]);
 });
 
-test("a resolve of the same fingerprint and startsAt is not swallowed by its firing", async () => {
+test("a resolve of the same fingerprint and startsAt is not swallowed by its firing as a duplicate", async () => {
   const h = harness();
 
   await h.deliver(payload([alert()], "am-s"));
   h.advance(60_000);
   const resolved = await h.deliver(payload([alert({ status: "resolved", endsAt: "2026-10-28T09:01:00Z" })], "am-s"));
 
-  assert.equal(h.pushed.length, 2);
-  assert.deepEqual(
-    h.pushed.map((a) => a.status),
-    ["firing", "resolved"]
-  );
+  // Not a duplicate of its firing: it is a resolve, handled as one (dropped, no thread)
   assert.equal(resolved.counts.duplicates, 0);
+  assert.equal(resolved.counts.resolvedDropped, 1);
 });
 
 test("a repeat_interval re-send of a still-firing alert, hours later, is not pushed again", async () => {
@@ -150,7 +165,7 @@ test("a restart does not re-push: a fresh dedupe on the same file drops the re-s
   const clock = Date.parse("2026-10-28T09:00:00Z");
   const pushedBefore: AlertmanagerAlert[] = [];
   const pushedAfter: AlertmanagerAlert[] = [];
-  const common = { remediate: () => {}, log: () => {} };
+  const common = { remediate: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} } };
 
   await deliverAlerts(payload([alert()], "am-s"), {
     ...common,
@@ -201,7 +216,7 @@ test("two copies of one alert in a single payload push once", async () => {
   const result = await h.deliver(payload([alert(), alert()], "am-s"));
 
   assert.equal(h.pushed.length, 1);
-  assert.deepEqual(result.counts, { received: 2, pushed: 1, remediable: 0, failed: 0, duplicates: 1 });
+  assert.deepEqual(result.counts, { received: 2, pushed: 1, remediable: 0, failed: 0, duplicates: 1, resolvedReplied: 0, resolvedDropped: 0 });
 });
 
 test("a failed push is not an acceptance: the other Alertmanager's copy still gets through", async () => {
@@ -212,7 +227,7 @@ test("a failed push is not an acceptance: the other Alertmanager's copy still ge
   const second = await h.deliver(payload([alert()], "am-r"));
 
   assert.equal(first.httpStatus, 207);
-  assert.deepEqual(first.counts, { received: 1, pushed: 0, remediable: 0, failed: 1, duplicates: 0 });
+  assert.deepEqual(first.counts, { received: 1, pushed: 0, remediable: 0, failed: 1, duplicates: 0, resolvedReplied: 0, resolvedDropped: 0 });
   assert.equal(second.counts.duplicates, 0);
   assert.equal(h.pushed.length, 1);
 });
@@ -226,14 +241,14 @@ test("remediable alerts go to the remediator, keep its own dedupe, and are never
 
   assert.equal(h.remediated.length, 2);
   assert.equal(h.pushed.length, 0);
-  assert.deepEqual(second.counts, { received: 1, pushed: 0, remediable: 1, failed: 0, duplicates: 0 });
+  assert.deepEqual(second.counts, { received: 1, pushed: 0, remediable: 1, failed: 0, duplicates: 0, resolvedReplied: 0, resolvedDropped: 0 });
 });
 
 test("each pushed alert is logged once with its fingerprint, status and startsAt, and nothing else", async () => {
   const h = harness();
   const secretive = alert({
     fingerprint: "ffff000011112222",
-    status: "resolved",
+    startsAt: "2026-10-28T08:41:00Z",
     labels: { alertname: "High Error Rate", severity: "critical", db_password: "hunter2" },
     annotations: { summary: "token=abc123" },
   });
@@ -242,7 +257,7 @@ test("each pushed alert is logged once with its fingerprint, status and startsAt
 
   assert.deepEqual(h.logs, [
     `[signoz-webhook] pushed alert fingerprint="a1b2c3d4e5f60718" status="firing" startsAt="${STARTS_AT}"`,
-    `[signoz-webhook] pushed alert fingerprint="ffff000011112222" status="resolved" startsAt="${STARTS_AT}"`,
+    `[signoz-webhook] pushed alert fingerprint="ffff000011112222" status="firing" startsAt="2026-10-28T08:41:00Z"`,
   ]);
   for (const line of h.logs) assert.doesNotMatch(line, /hunter2|abc123|High Error Rate/);
 });
@@ -287,4 +302,82 @@ test("remediable alerts are not logged as pushed", async () => {
   await h.deliver(payload([alert({ labels: { alertname: "Remediable: otel_agent", sentinel_class: "remediable" } })], "am-s"));
 
   assert.deepEqual(h.logs, []);
+});
+
+// -- B2: a resolve never reaches the session ------------------------------------------------
+
+const RESOLVED = { status: "resolved" as const, endsAt: "2026-10-28T09:05:00Z" };
+
+test("a resolved alert with no escalation thread does not reach the session", async () => {
+  const h = harness();
+
+  const result = await h.deliver(payload([alert(RESOLVED)], "am-s"));
+
+  assert.equal(h.pushed.length, 0);
+  assert.equal(h.replies.length, 0);
+  assert.deepEqual(result, {
+    httpStatus: 200,
+    counts: { received: 1, pushed: 0, remediable: 0, failed: 0, duplicates: 0, resolvedReplied: 0, resolvedDropped: 1 },
+  });
+  assert.deepEqual(h.logs, [`[signoz-webhook] dropped resolved alert fingerprint="a1b2c3d4e5f60718" status="resolved" startsAt="${STARTS_AT}": no live escalation thread`]);
+});
+
+test("a resolved alert with a live escalation thread is answered in that thread, and does not reach the session", async () => {
+  const h = harness({ threads: { a1b2c3d4e5f60718: THREAD } });
+
+  const result = await h.deliver(payload([alert(RESOLVED)], "am-s"));
+
+  assert.equal(h.pushed.length, 0);
+  assert.deepEqual(h.replies, [{ thread: THREAD, alert: alert(RESOLVED) }]);
+  assert.equal(result.counts.resolvedReplied, 1);
+  assert.equal(result.counts.pushed, 0);
+  assert.deepEqual(h.logs, [
+    `[signoz-webhook] answered resolved alert fingerprint="a1b2c3d4e5f60718" status="resolved" startsAt="${STARTS_AT}" in its escalation thread "1700000000.000100"`,
+  ]);
+});
+
+test("the second Alertmanager's copy of a resolve is not answered in the thread twice", async () => {
+  const h = harness({ threads: { a1b2c3d4e5f60718: THREAD } });
+
+  await h.deliver(payload([alert(RESOLVED)], "am-s"));
+  h.advance(30_000);
+  const second = await h.deliver(payload([alert(RESOLVED)], "am-r"));
+
+  assert.equal(h.replies.length, 1);
+  assert.equal(second.counts.duplicates, 1);
+});
+
+test("a resolved alert whose thread reply fails goes to the session, so the resolution is never lost", async () => {
+  const h = harness({ threads: { a1b2c3d4e5f60718: THREAD }, failReplies: 1 });
+
+  const result = await h.deliver(payload([alert(RESOLVED)], "am-s"));
+
+  assert.deepEqual(
+    h.pushed.map((a) => a.status),
+    ["resolved"]
+  );
+  assert.equal(result.counts.resolvedReplied, 0);
+  assert.match(h.logs[0], /could not answer resolved alert .* pushing it to the agent: slack chat.postMessage refused: channel_not_found/);
+});
+
+test("a resolved alert that cannot be keyed has no thread to find: dropped, not pushed", async () => {
+  const h = harness({ threads: { "": THREAD } });
+
+  const result = await h.deliver(payload([alert({ ...RESOLVED, fingerprint: "" })], "am-s"));
+
+  assert.equal(h.pushed.length, 0);
+  assert.equal(result.counts.resolvedDropped, 1);
+});
+
+test("in one payload, the firing alert is pushed and the resolved one is answered in its thread", async () => {
+  const h = harness({ threads: { resolvedfp: THREAD } });
+
+  const result = await h.deliver(payload([alert(), alert({ ...RESOLVED, fingerprint: "resolvedfp" })], "am-s"));
+
+  assert.deepEqual(
+    h.pushed.map((a) => a.fingerprint),
+    ["a1b2c3d4e5f60718"]
+  );
+  assert.equal(h.replies.length, 1);
+  assert.equal(result.counts.pushed, 1);
 });
