@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { AlertmanagerAlert } from "./alert-delivery.js";
-import { composeAlertEvent, defangPayload, extractMeta, formatAlertContent } from "./alert-format.js";
+import { composeAlertEvent, composeGroupEvent, defangPayload, extractMeta, formatAlertContent } from "./alert-format.js";
 import type { KedbMatch } from "./kedb-index.js";
 
 function alert(overrides: Partial<AlertmanagerAlert> = {}): AlertmanagerAlert {
@@ -68,4 +68,36 @@ test("the payload text itself is unchanged from before the KEDB", () => {
   const { content } = composeAlertEvent(a, "firing", NONE, "1a2b3c4d");
   assert.ok(content.includes(formatAlertContent(a, "firing")));
   assert.deepEqual(extractMeta(a, "firing"), { alert_name: "Falco Suspicious Process", severity: "warning", status: "firing", fingerprint: "2ecf15e3f8af5ccc" });
+});
+
+test("one alert's group event is exactly its own event", () => {
+  const single = composeGroupEvent([{ alert: alert(), kedb: NONE }], "firing");
+  assert.equal(single.meta.alert_count, undefined);
+  assert.equal(single.meta.fingerprint, "2ecf15e3f8af5ccc");
+  assert.equal(single.content.split("\n")[0].startsWith("--- alert payload "), true);
+});
+
+test("a group event lists every alert with its own payload and KEDB block, and names the count", () => {
+  const second = alert({ fingerprint: "bbbb", labels: { alertname: "Pod CrashLooping", severity: "critical" } });
+  const { content, meta } = composeGroupEvent(
+    [
+      { alert: alert(), kedb: NONE },
+      { alert: second, kedb: NONE },
+    ],
+    "firing"
+  );
+
+  assert.match(content, /^2 alerts arrived in one Alertmanager notification\. Triage each one\./);
+  assert.equal(content.split("\n").filter((l) => l.startsWith("=== alert ")).length, 2);
+  assert.equal(content.split("\n").filter((l) => l.startsWith("--- alert payload ")).length, 2);
+  assert.equal(content.split("\n").filter((l) => l.startsWith("--- KEDB")).length, 2);
+  assert.equal(meta.alert_count, "2");
+  assert.equal(meta.fingerprints, "2ecf15e3f8af5ccc,bbbb");
+  assert.equal(meta.alert_name, "Falco Suspicious Process, Pod CrashLooping");
+  assert.equal(meta.severity, "critical");
+  assert.equal(meta.kedb_match, undefined);
+});
+
+test("a group event with no alert is refused", () => {
+  assert.throws(() => composeGroupEvent([], "firing"), RangeError);
 });

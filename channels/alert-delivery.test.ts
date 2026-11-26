@@ -50,6 +50,8 @@ function harness(options: { failPushes?: number; threads?: Record<string, LiveTh
   let replyFailuresLeft = options.failReplies ?? 0;
   const replies: Array<{ thread: LiveThread; alert: AlertmanagerAlert }> = [];
   const pushed: AlertmanagerAlert[] = [];
+  /** One entry per push to the session: the alerts that message listed. */
+  const pushes: AlertmanagerAlert[][] = [];
   const remediated: AlertmanagerAlert[] = [];
   const logs: string[] = [];
   const dedupe = createAlertDedupe({ now: () => clock });
@@ -66,12 +68,14 @@ function harness(options: { failPushes?: number; threads?: Record<string, LiveTh
   const deps = {
     dedupe,
     resolvedReplier,
-    push: async (a: AlertmanagerAlert) => {
+    push: async (sent: AlertmanagerAlert[] | AlertmanagerAlert) => {
       if (failuresLeft > 0) {
         failuresLeft--;
         throw new Error("agent notification timed out after 10000 ms");
       }
-      pushed.push(a);
+      const group = Array.isArray(sent) ? sent : [sent];
+      pushes.push(group);
+      pushed.push(...group);
     },
     remediate: (a: AlertmanagerAlert) => {
       remediated.push(a);
@@ -80,6 +84,7 @@ function harness(options: { failPushes?: number; threads?: Record<string, LiveTh
   };
   return {
     pushed,
+    pushes,
     replies,
     remediated,
     logs,
@@ -170,13 +175,13 @@ test("a restart does not re-push: a fresh dedupe on the same file drops the re-s
   await deliverAlerts(payload([alert()], "am-s"), {
     ...common,
     dedupe: createAlertDedupe({ path, now: () => clock }),
-    push: async (a) => void pushedBefore.push(a),
+    push: async (a) => void pushedBefore.push(...a),
   });
   // The nightly restart: a new process, a new dedupe, the same file
   const after = await deliverAlerts(payload([alert()], "am-s"), {
     ...common,
     dedupe: createAlertDedupe({ path, now: () => clock + 6 * 60 * 60 * 1000 }),
-    push: async (a) => void pushedAfter.push(a),
+    push: async (a) => void pushedAfter.push(...a),
   });
 
   assert.equal(pushedBefore.length, 1);
@@ -380,4 +385,76 @@ test("in one payload, the firing alert is pushed and the resolved one is answere
   );
   assert.equal(h.replies.length, 1);
   assert.equal(result.counts.pushed, 1);
+});
+
+// -- B4: one push per notification, listing only the alerts not yet seen --------------------
+
+function burst(fingerprints: string[]): AlertmanagerAlert[] {
+  return fingerprints.map((fingerprint) => alert({ fingerprint, labels: { alertname: "Falco Suspicious Process", severity: "warning" } }));
+}
+
+test("a notification of 3 new alerts is one push listing all 3", async () => {
+  const h = harness();
+
+  const result = await h.deliver(payload(burst(["n1", "n2", "n3"]), "am-s"));
+
+  assert.equal(h.pushes.length, 1);
+  assert.deepEqual(
+    h.pushes[0].map((a) => a.fingerprint),
+    ["n1", "n2", "n3"]
+  );
+  assert.equal(result.counts.pushed, 3);
+});
+
+test("a group of 5 with 3 already seen is one push listing the 2 new ones", async () => {
+  const h = harness();
+  await h.deliver(payload(burst(["s1", "s2", "s3"]), "am-s"));
+  h.advance(60_000);
+
+  const result = await h.deliver(payload(burst(["s1", "s2", "s3", "n1", "n2"]), "am-r"));
+
+  assert.equal(h.pushes.length, 2);
+  assert.deepEqual(
+    h.pushes[1].map((a) => a.fingerprint),
+    ["n1", "n2"]
+  );
+  assert.deepEqual(result.counts, { received: 5, pushed: 2, remediable: 0, failed: 0, duplicates: 3, resolvedReplied: 0, resolvedDropped: 0 });
+});
+
+test("a group whose alerts were all seen is not pushed at all", async () => {
+  const h = harness();
+  await h.deliver(payload(burst(["s1", "s2"]), "am-s"));
+
+  const result = await h.deliver(payload(burst(["s1", "s2"]), "am-s"));
+
+  assert.equal(h.pushes.length, 1);
+  assert.equal(result.counts.pushed, 0);
+});
+
+test("a failed group push fails every alert in it and releases their keys", async () => {
+  const h = harness({ failPushes: 1 });
+
+  const first = await h.deliver(payload(burst(["n1", "n2"]), "am-s"));
+  const retry = await h.deliver(payload(burst(["n1", "n2"]), "am-r"));
+
+  assert.equal(first.httpStatus, 207);
+  assert.equal(first.counts.failed, 2);
+  assert.equal(h.logs.filter((line) => line.includes("could not push alert")).length, 2);
+  assert.deepEqual(
+    h.pushes[0].map((a) => a.fingerprint),
+    ["n1", "n2"]
+  );
+  assert.equal(retry.counts.duplicates, 0);
+});
+
+test("resolved alerts in the notification are not listed in the push", async () => {
+  const h = harness();
+
+  await h.deliver(payload([...burst(["n1", "n2"]), alert({ fingerprint: "r1", ...RESOLVED })], "am-s"));
+
+  assert.equal(h.pushes.length, 1);
+  assert.deepEqual(
+    h.pushes[0].map((a) => a.fingerprint),
+    ["n1", "n2"]
+  );
 });

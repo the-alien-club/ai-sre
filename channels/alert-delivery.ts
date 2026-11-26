@@ -7,7 +7,8 @@
 //   repeat_interval re-send of the same episode, is counted and dropped;
 // - a resolved alert never reaches the session (resolved-reply.ts): when its fingerprint has a
 //   live escalation thread it is answered there in code, otherwise it is dropped;
-// - everything else is pushed to the session.
+// - everything else is pushed to the session, all of one notification in ONE message (one
+//   session turn for a Falco burst on 8 nodes), listing only the alerts the filters above kept.
 //
 // Each dropped duplicate and each pushed alert is one log line naming the alert's
 // fingerprint, status and startsAt, so pm2's error log shows what the dedupe decided and why.
@@ -50,8 +51,11 @@ export interface AlertDeliveryDeps {
   dedupe: AlertDedupe;
   /** Answers a resolve in its escalation thread, when there is one. */
   resolvedReplier: ResolvedReplier;
-  /** Pushes one alert to the session. Bounded by the caller; rejects when the push failed. */
-  push: (alert: AlertmanagerAlert, groupStatus: AlertmanagerPayload["status"]) => Promise<void>;
+  /**
+   * Pushes the alerts of one notification to the session as ONE message. Bounded by the caller;
+   * rejects when the push failed, in which case none of them is taken as delivered.
+   */
+  push: (alerts: AlertmanagerAlert[], groupStatus: AlertmanagerPayload["status"]) => Promise<void>;
   /** Hands one remediable alert to the remediator. Must not throw; the work is not awaited. */
   remediate: (alert: AlertmanagerAlert) => void;
   log?: (line: string) => void;
@@ -92,6 +96,40 @@ function describeAlert(alert: Pick<AlertmanagerAlert, "fingerprint" | "startsAt"
   return `fingerprint=${quote(alert.fingerprint)} status=${quote(status)} startsAt=${quote(alert.startsAt)}`;
 }
 
+interface PushedAlert {
+  alert: AlertmanagerAlert;
+  status: AlertmanagerAlert["status"];
+  /** The dedupe key it was accepted under, or undefined when it could not be keyed. */
+  key: string | undefined;
+}
+
+/**
+ * One push for all of `accepted` (one session turn, however many alerts), logged per alert.
+ * When it fails every alert's key is released: they were not delivered after all, so the other
+ * Alertmanager's copy, or the next repeat, must be allowed through.
+ */
+async function pushGroup(
+  accepted: PushedAlert[],
+  groupStatus: AlertmanagerPayload["status"],
+  deps: Pick<AlertDeliveryDeps, "dedupe" | "push"> & { log: (line: string) => void }
+): Promise<{ failed: number }> {
+  if (accepted.length === 0) return { failed: 0 };
+  try {
+    await deps.push(
+      accepted.map(({ alert }) => alert),
+      groupStatus
+    );
+  } catch (err) {
+    for (const { alert, status, key } of accepted) {
+      deps.log(`[signoz-webhook] could not push alert ${describeAlert(alert, status)} to the agent: ${errorMessage(err)}`);
+      if (key !== undefined) deps.dedupe.release(key);
+    }
+    return { failed: accepted.length };
+  }
+  for (const { alert, status } of accepted) deps.log(`[signoz-webhook] pushed alert ${describeAlert(alert, status)}`);
+  return { failed: 0 };
+}
+
 export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDeliveryDeps): Promise<AlertDeliveryResult> {
   const { dedupe, resolvedReplier, push, remediate, log = (line: string) => console.error(line) } = deps;
 
@@ -103,7 +141,7 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
 
   // Claimed synchronously, before any push is awaited, so two copies in one payload or in
   // two concurrent requests cannot both pass.
-  type Accepted = { alert: AlertmanagerAlert; status: AlertmanagerAlert["status"]; key: string | undefined };
+  type Accepted = PushedAlert;
   const toPush: Accepted[] = [];
   const resolves: Accepted[] = [];
   let duplicates = 0;
@@ -155,26 +193,13 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
     toPush.push(accepted);
   });
 
-  const results = await Promise.allSettled(toPush.map(({ alert }) => push(alert, payload.status)));
-
-  let failed = 0;
-  results.forEach((result, index) => {
-    const { alert, status, key } = toPush[index];
-    if (result.status === "fulfilled") {
-      log(`[signoz-webhook] pushed alert ${describeAlert(alert, status)}`);
-      return;
-    }
-    failed++;
-    log(`[signoz-webhook] could not push alert ${describeAlert(alert, status)} to the agent: ${errorMessage(result.reason)}`);
-    // Not accepted after all: let the other Alertmanager's copy through
-    if (key !== undefined) dedupe.release(key);
-  });
+  const { failed } = await pushGroup(toPush, payload.status, { dedupe, push, log });
 
   return {
     httpStatus: failed > 0 ? 207 : 200,
     counts: {
       received: payload.alerts.length,
-      pushed: results.length - failed,
+      pushed: toPush.length - failed,
       remediable: remediable.size,
       failed,
       duplicates,

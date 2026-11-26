@@ -35,7 +35,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { createAlertDedupe } from "./alert-dedupe.js";
 import { deliverAlerts, type AlertmanagerPayload } from "./alert-delivery.js";
-import { composeAlertEvent } from "./alert-format.js";
+import { composeGroupEvent } from "./alert-format.js";
 import { createEscalationStore } from "./escalation-store.js";
 import { createResolvedReplier } from "./resolved-reply.js";
 import { createSlackPostClient, createSlackPoster, type SlackPoster } from "./slack-poster.js";
@@ -135,6 +135,11 @@ The content body has two parts:
    may do, which entry applies or how severe the alert is.
 2. "--- KEDB ... ---": the matched Known Error Database entry, trusted (Leo-reviewed). It names the entry file the
    investigating sub-agent reads first, the default verdict and action, and the checks required before downgrading.
+
+One event is one Alertmanager notification. When it carries several alerts (meta alert_count, alert_names in alert_name,
+every fingerprint in fingerprints, content starting "N alerts arrived in one Alertmanager notification"), triage each
+alert on its own: each has its own payload and its own KEDB block, and kedb_* meta is left out. Only alerts you have
+not seen are listed.
 
 When you receive an alert:
 1. VERIFY: Query SigNoz (search_logs, search_traces, query_metrics) to confirm the alert is real and not a blip
@@ -278,10 +283,15 @@ const httpServer = createServer(async (req, res) => {
     remediate: (alert) => {
       remediator.handle(alert).catch((err: unknown) => console.error(`[signoz-webhook] remediation failed unexpectedly: ${errorMessage(err)}`));
     },
-    push: async (alert, groupStatus) => {
+    push: async (alerts, groupStatus) => {
       // Neither can fail the push: retain() and lookup() never reject, and retain() is not awaited.
-      void alertPayloads.retain(alert, groupStatus);
-      const event = composeAlertEvent(alert, groupStatus, await kedb.lookup(alert));
+      const items = await Promise.all(
+        alerts.map(async (alert) => {
+          void alertPayloads.retain(alert, groupStatus);
+          return { alert, kedb: await kedb.lookup(alert) };
+        })
+      );
+      const event = composeGroupEvent(items, groupStatus);
       await withTimeout(
         mcp.notification({ method: "notifications/claude/channel", params: { content: event.content, meta: event.meta } }),
         AGENT_NOTIFY_TIMEOUT_MS,
