@@ -470,6 +470,23 @@ claude auth login
 # Follow the OAuth flow in browser
 ```
 
+### Logging in again after the token expired
+
+Claude Code refreshes its OAuth access token on its own. When that refresh fails, every turn
+answers `Please run /login · API Error: 401`, `/health/session` stays 503 with
+`"cause":"oauth_expired"`, and the session watchdog logs it at priority err on every check
+(`journalctl -u sre-agent-session-watchdog -p err`). A restart cannot fix it; only a person can:
+
+1. In your own interactive SSH session: `ssh sre-agent@<vm>`, then `claude auth login --claudeai`.
+   It prints an authorize URL and waits on a random `127.0.0.1` port (`ss -ltnp | grep claude`).
+   Open the URL, authorize, and finish the login in that same terminal (forward the port if the
+   browser needs the callback). Never drive it from a non-interactive ssh, tmux `send-keys` or
+   `curl` to the callback: the prompt reads `/dev/tty`, and each failed try burns the code.
+2. Check it, because `claude auth status` reports `loggedIn: true` even with an expired token:
+   `cd ~ && claude -p "say AUTH_OK" --model claude-haiku-4-5-20251001` must print `AUTH_OK`.
+3. `pm2 restart sre-agent`. Within about 7 min `/health/session` answers 200 and the watchdog
+   removes `session_cause`.
+
 ## 9b. Put TLS in front of the webhooks (Caddy)
 
 The webhook channels must not be reachable in cleartext: the shared secret and every
@@ -638,14 +655,17 @@ journalctl -u sre-agent-session-watchdog -p warning         # failures, restarts
 sudo ls -l /var/lib/sre-agent-watchdog/
 sudo cat /var/lib/sre-agent-watchdog/last_restart           # {"last_restart_at":...,"restarts_last_hour":N,"restarts":[...]}
 sudo cat /var/lib/sre-agent-watchdog/restart_history        # epoch seconds of the restarts of the last hour
+sudo cat /var/lib/sre-agent-watchdog/session_cause          # present only while it names a cause: {"cause":"oauth_expired","since":...}
 sudo cat /var/lib/sre-agent-watchdog/first_failure          # epoch of the current failure streak; absent while healthy
 curl -s http://127.0.0.1:8788/health/session                # also reports last_restart_at and restarts_last_hour
 ```
 
 `/health/session` reads `last_restart` on each request and adds `last_restart_at` (null when
 none is recorded) and `restarts_last_hour` (0 when none; null when the record cannot be read,
-which the channel logs). Its status and other fields still come only from the heartbeat. Set
-`SRE_WATCHDOG_LAST_RESTART_PATH` in `.env` only if the state directory moves.
+which the channel logs). It also reads `session_cause` and adds `cause` (`oauth_expired`, null
+when the watchdog names none, `record_unreadable` when the file is broken) and `cause_since`. Its
+status and other fields still come only from the heartbeat. Set `SRE_WATCHDOG_LAST_RESTART_PATH`
+and `SRE_SESSION_CAUSE_PATH` in `.env` only if the state directory moves.
 
 To stop it, for maintenance that keeps the session down on purpose:
 `sudo systemctl stop sre-agent-session-watchdog.timer` (and `start` it afterwards). A
