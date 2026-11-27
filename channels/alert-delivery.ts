@@ -174,6 +174,9 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
   const toHold: Accepted[] = [];
   const resolves: Accepted[] = [];
   let duplicates = 0;
+  // Firing duplicates of a sentinel alert: the session has the alert already, but its group may have
+  // no issue (the filing failed when it first came), and the fix waits for one
+  const refile: AlertmanagerAlert[] = [];
   for (const alert of payload.alerts) {
     if (remediable.has(alert)) continue;
     const status = alert.status ?? payload.status;
@@ -181,6 +184,7 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
     if (verdict.kind === "duplicate") {
       duplicates++;
       log(`[signoz-webhook] dropped duplicate alert ${describeAlert(alert, status)}: first accepted ${seconds(verdict.ageMs)} ago`);
+      if (status === "firing" && alert.labels?.sentinel_class) refile.push(alert);
       continue;
     }
     const accepted: Accepted = { alert, status, key: verdict.kind === "first" ? verdict.key : undefined };
@@ -254,6 +258,21 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
   }
 
   const { failed } = await pushGroup(toPush, payload.status, { dedupe, push, log }, ticket);
+
+  // A re-send is the only retry a failed filing gets: the group's issue is filed now if it still has
+  // none, and the fix starts with it (the remediator's own record stops a second run). Skipped when
+  // this notification just tried the group.
+  if (refile.length > 0 && ticket === undefined) {
+    const late = await ticketer.ticketFor({ groupLabels: payload.groupLabels }, refile, { onlyIfUnrecorded: true });
+    if (late?.status === "filed") {
+      log(`[signoz-webhook] filed ${late.issueKey} for a re-sent alert whose group had no issue`);
+      for (const alert of refile) {
+        if (isFixAlongside(alert)) fixAlongside(alert, late);
+      }
+    } else if (late?.status === "failed") {
+      log(`[signoz-webhook] ERROR: a re-sent alert's group still has no SDS issue: ${late.reason}`);
+    }
+  }
 
   return {
     httpStatus: failed > 0 ? 207 : 200,

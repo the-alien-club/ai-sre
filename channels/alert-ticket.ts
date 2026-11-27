@@ -149,8 +149,14 @@ export interface AlertTicketer {
   /**
    * The issue for the group the firing `alerts` belong to, filed if it does not exist yet; undefined
    * when none of them is of a ticket kind. Never throws: a failure is the `failed` outcome.
+   * With `onlyIfUnrecorded` it also answers undefined, without a Jira call, for a group whose issue
+   * is already recorded: the retry of a filing that failed.
    */
-  ticketFor(group: { groupLabels: Record<string, string> | undefined }, alerts: AlertmanagerAlert[]): Promise<TicketOutcome | undefined>;
+  ticketFor(
+    group: { groupLabels: Record<string, string> | undefined },
+    alerts: AlertmanagerAlert[],
+    options?: { onlyIfUnrecorded?: boolean }
+  ): Promise<TicketOutcome | undefined>;
 }
 
 function errorMessage(err: unknown): string {
@@ -250,7 +256,7 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
   }
 
   return {
-    async ticketFor(group, alerts) {
+    async ticketFor(group, alerts, options = {}) {
       const candidates = alerts.filter((alert) => alert.status === "firing" && alert.labels.sentinel_class);
       if (candidates.length === 0) return undefined;
 
@@ -274,6 +280,8 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
         log(`[alert-ticket] ERROR: no SDS issue filed: ${reason}`);
         return { status: "failed", reason };
       }
+
+      if (options.onlyIfUnrecorded && records.has(identity)) return undefined;
 
       const running = inflight.get(identity);
       if (running !== undefined) return running;

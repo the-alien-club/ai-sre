@@ -127,7 +127,9 @@ function harness(
         : options.ticket === undefined
         ? NO_TICKETS
         : {
-            ticketFor: async (group: { groupLabels: Record<string, string> | undefined }, alerts: AlertmanagerAlert[]) => {
+            ticketFor: async (group: { groupLabels: Record<string, string> | undefined }, alerts: AlertmanagerAlert[], asked?: { onlyIfUnrecorded?: boolean }) => {
+              // A canned answer stands for a group that has its issue: a retry has nothing to file
+              if (asked?.onlyIfUnrecorded) return undefined;
               ticketAsks.push({ groupLabels: group.groupLabels, alerts });
               return options.ticket;
             },
@@ -823,4 +825,50 @@ test("two alerts of one group delivered first by different Alertmanagers share o
 
   assert.equal(jira.created.length, 1, "the group's issue is found by its label, not filed again");
   assert.deepEqual(h.pushedTickets.map((t) => (t?.status === "filed" ? t.issueKey : undefined)), ["SDS-100", "SDS-100"]);
+});
+
+// -- A failed filing is retried, and a restart during it loses nothing ------------------------------
+
+test("an alert whose filing failed gets its issue and its fix when it is re-sent, though the session already has it", async () => {
+  const jira = countingJira();
+  let jiraDown = true;
+  const search = jira.search.bind(jira);
+  jira.search = async (jql, max) => {
+    if (jiraDown) throw new Error("Jira search failed with HTTP 503");
+    return search(jql, max);
+  };
+  const records = new Map<string, AlertTicketRecord>();
+  const ticketer = createAlertTicketer({ jira, records, persist: () => {}, loadKinds: async () => HOP_KINDS, callTimeoutMs: 100, budgetMs: 1000, log: () => {} });
+  const h = harness({ ticketer });
+  const fixing = alert({ labels: ALONGSIDE_LABELS });
+
+  await h.deliver(groupPayload([fixing], "am-s"));
+  assert.deepEqual(h.fixes.map((f) => f.ticket?.status), ["failed"], "the fixer is told there is no issue, and refuses");
+  assert.equal(h.pushedTickets[0]?.status, "failed");
+
+  jiraDown = false;
+  h.advance(60_000);
+  const resent = await h.deliver(groupPayload([fixing], "am-r"));
+
+  assert.equal(resent.counts.duplicates, 1, "the session is not pushed the alert again");
+  assert.equal(h.pushes.length, 1);
+  assert.equal(jira.created.length, 1, "the issue is filed on the re-send");
+  assert.deepEqual(h.fixes.map((f) => f.ticket?.status), ["failed", "filed"]);
+  const late = h.fixes[1].ticket;
+  assert.equal(late?.status === "filed" ? late.issueKey : undefined, "SDS-100");
+});
+
+test("a re-sent alert whose group already has its issue costs no Jira call and starts no second fix", async () => {
+  const jira = countingJira();
+  const records = new Map<string, AlertTicketRecord>();
+  const ticketer = createAlertTicketer({ jira, records, persist: () => {}, loadKinds: async () => HOP_KINDS, callTimeoutMs: 100, budgetMs: 1000, log: () => {} });
+  const h = harness({ ticketer });
+  const fixing = alert({ labels: ALONGSIDE_LABELS });
+
+  await h.deliver(groupPayload([fixing], "am-s"));
+  h.advance(60_000);
+  await h.deliver(groupPayload([fixing], "am-r"));
+
+  assert.equal(jira.created.length, 1);
+  assert.equal(h.fixes.length, 1);
 });
