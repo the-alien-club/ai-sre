@@ -18,6 +18,15 @@
 #   and sentinel's `sre_agent` hop pages one.
 # - Every attempt counts toward the cap, including one pm2 reported as failed.
 #
+# It also names the one cause it can see that no restart fixes: an expired Claude OAuth token. Claude
+# Code refreshes its access token before it expires, so while the session works `expiresAt` in its
+# credentials file stays in the future. One more than AUTH_EXPIRED_GRACE_SECONDS in the past means the
+# refresh failed, and every turn, heartbeats included, answers 401 "Please run /login". That is how
+# the agent was down from 2026-11-11 to 2026-11-26 while this script restarted it twice an hour and
+# said only "never_acked". Now each failing check logs it at priority err with what a human must run,
+# and writes `session_cause`, which GET /health/session reports. Restarts go on as before; the cap
+# still bounds them.
+#
 # Every decision is one line on stderr, which systemd sends to the journal with the priority
 # in its `<N>` prefix (journalctl -u sre-agent-session-watchdog). stdout is left to pm2.
 #
@@ -28,10 +37,13 @@
 #   restart_history  epoch seconds of each restart in the last CAP_PERIOD_SECONDS, one per line
 #   last_restart     JSON for operators and for GET /health/session (channels/watchdog-restarts.ts):
 #                    {"last_restart_at":"<ISO>","restarts_last_hour":N,"restarts":["<ISO>",...]}
+#   session_cause    JSON for GET /health/session (channels/session-cause.ts), present only while
+#                    the probe fails for a cause no restart fixes: {"cause":"oauth_expired","since":"<ISO>"}
 #
 # Environment (set by the service unit; nothing is defaulted):
-#   SRE_WATCHDOG_URL  the session probe, http://127.0.0.1:8788/health/session
-#   STATE_DIRECTORY   where the state lives
+#   SRE_WATCHDOG_URL        the session probe, http://127.0.0.1:8788/health/session
+#   STATE_DIRECTORY         where the state lives
+#   SRE_CLAUDE_CREDENTIALS  the agent user's Claude Code credentials, /home/sre-agent/.claude/.credentials.json
 #
 # Every external wait is bounded (CLAUDE_ERROR_PATTERNS.md §14): curl by --max-time, pm2 by
 # timeout(1), and the whole run by the unit's TimeoutStartSec.
@@ -46,14 +58,18 @@ readonly CURL_CONNECT_TIMEOUT_SECONDS=2
 readonly CURL_MAX_TIME_SECONDS=5
 readonly PM2_TIMEOUT_SECONDS=120
 readonly PM2_APP=sre-agent
+# A healthy session refreshes its token before expiresAt; this much past it, the refresh has failed.
+readonly AUTH_EXPIRED_GRACE_SECONDS=900
 
 readonly URL="${SRE_WATCHDOG_URL:?SRE_WATCHDOG_URL must be set to the session probe URL}"
 readonly STATE_DIR="${STATE_DIRECTORY:?STATE_DIRECTORY must be set to the watchdog state directory}"
+readonly CREDENTIALS="${SRE_CLAUDE_CREDENTIALS:?SRE_CLAUDE_CREDENTIALS must be set to the Claude Code credentials file}"
 
 readonly FIRST_FAILURE_FILE="$STATE_DIR/first_failure"
 readonly LAST_CHECK_FILE="$STATE_DIR/last_check"
 readonly HISTORY_FILE="$STATE_DIR/restart_history"
 readonly LAST_RESTART_FILE="$STATE_DIR/last_restart"
+readonly CAUSE_FILE="$STATE_DIR/session_cause"
 readonly LOCK_FILE="$STATE_DIR/lock"
 
 # log <priority> <message>: one journal line. 3 err, 4 warning, 6 info. On stderr, so a log
@@ -139,6 +155,33 @@ probe() {
   fi
 }
 
+# oauth_expired_at <now>: the ISO time the Claude OAuth access token expired, if that is more than
+# AUTH_EXPIRED_GRACE_SECONDS ago; nothing if it is still valid or only just expired. Fails when the
+# credentials hold no expiresAt: the cause is then unknown, and never reported as "not expired".
+oauth_expired_at() {
+  local now="$1" expires_ms expires
+  if ! expires_ms="$(jq -er '.claudeAiOauth.expiresAt | numbers | floor' "$CREDENTIALS")"; then
+    log 3 "cannot read claudeAiOauth.expiresAt from ${CREDENTIALS}; whether the Claude OAuth token expired is unknown"
+    return 1
+  fi
+  expires=$(( expires_ms / 1000 ))
+  if (( now - expires > AUTH_EXPIRED_GRACE_SECONDS )); then
+    iso_time "$expires"
+  fi
+}
+
+# diagnose <now>: on a failing probe, names a cause no restart fixes, or clears a stale one.
+diagnose() {
+  local now="$1" expired=""
+  expired="$(oauth_expired_at "$now")" || expired=""
+  if [ -z "$expired" ]; then
+    rm -f "$CAUSE_FILE"
+    return 0
+  fi
+  write_atomically "$CAUSE_FILE" "{\"cause\":\"oauth_expired\",\"since\":\"${expired}\"}"
+  log 3 "the Claude OAuth access token expired at ${expired} and was not refreshed: every turn answers 401 and no restart can fix it. A human must log in again on this VM (INSTALL.md §9): claude auth login --claudeai, then pm2 restart ${PM2_APP}"
+}
+
 # restart_agent <now> <streak-seconds>
 restart_agent() {
   local now="$1" streak="$2" listed
@@ -193,6 +236,7 @@ main() {
   probe
 
   if [ "$PROBE_CODE" = 200 ]; then
+    rm -f "$CAUSE_FILE"
     if [ -n "$first_failure" ]; then
       log 6 "session healthy again (HTTP 200, ${PROBE_DETAIL}) after $((now - first_failure))s of failures; window cleared"
       rm -f "$FIRST_FAILURE_FILE"
@@ -201,6 +245,8 @@ main() {
     fi
     return 0
   fi
+
+  diagnose "$now"
 
   if [ -z "$first_failure" ]; then
     write_atomically "$FIRST_FAILURE_FILE" "$now"

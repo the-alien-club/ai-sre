@@ -54,6 +54,7 @@ import { createRemediator, DEFAULT_REMEDIATION_CONFIG_PATH, readRemediationConfi
 import { createSessionHeartbeat, HEARTBEAT_ACK_TOOL } from "./session-heartbeat.js";
 import { extractPresentedToken, isAuthorized, requireWebhookToken } from "./webhook-auth.js";
 import { createWatchdogRestartsReader, DEFAULT_WATCHDOG_LAST_RESTART_PATH, withWatchdogRestarts } from "./watchdog-restarts.js";
+import { createSessionCauseReader, DEFAULT_SESSION_CAUSE_PATH } from "./session-cause.js";
 import { withTimeout } from "./with-timeout.js";
 
 // -- Configuration (env vars, with sensible defaults) -------------------------
@@ -70,6 +71,8 @@ const REMEDIATION = readRemediationConfig(DEFAULT_REMEDIATION_CONFIG_PATH);
 const DATA_DIR = process.env.SRE_DATA_DIR ?? join(dirname(dirname(resolve(fileURLToPath(import.meta.url)))), "data");
 // The session watchdog's restart record (scripts/session-watchdog.sh), reported by /health/session
 const WATCHDOG_LAST_RESTART_PATH = process.env.SRE_WATCHDOG_LAST_RESTART_PATH ?? DEFAULT_WATCHDOG_LAST_RESTART_PATH;
+// The cause the watchdog names when no restart can fix the session (an expired OAuth token)
+const SESSION_CAUSE_PATH = process.env.SRE_SESSION_CAUSE_PATH ?? DEFAULT_SESSION_CAUSE_PATH;
 // The sre-kedb checkout (INSTALL.md §4b). Missing or broken, alerts go out with kedb_match=none.
 const KEDB_DIR = process.env.SRE_KEDB_DIR ?? DEFAULT_KEDB_DIR;
 
@@ -110,6 +113,7 @@ if (SLACK_BOT_TOKEN === undefined || SLACK_BOT_TOKEN === "") {
 const escalationStore = createEscalationStore({ path: join(DATA_DIR, "slack-escalations.json") });
 const resolvedReplier = createResolvedReplier({ loadEscalations: () => escalationStore.load(), poster: slackPoster });
 const readWatchdogRestarts = createWatchdogRestartsReader({ path: WATCHDOG_LAST_RESTART_PATH });
+const readSessionCause = createSessionCauseReader({ path: SESSION_CAUSE_PATH });
 const kedb = createKedbLookup({ dir: KEDB_DIR, timeoutMs: KEDB_LOOKUP_TIMEOUT_MS });
 const alertPayloads = createAlertPayloadStore({ dir: join(DATA_DIR, "alert-payloads") });
 
@@ -265,10 +269,11 @@ const httpServer = createServer(async (req, res) => {
   }
 
   // Session check: the session answered a heartbeat recently. Public through Caddy, no secrets.
-  // The watchdog's restarts ride along in the body; only the heartbeat decides the status.
+  // The watchdog's restarts and the cause it names ride along in the body; only the heartbeat
+  // decides the status.
   if (req.method === "GET" && url.pathname === "/health/session") {
     const { httpStatus, body } = withWatchdogRestarts(heartbeat.health(), await readWatchdogRestarts());
-    respond(res, httpStatus, JSON.stringify(body), "application/json");
+    respond(res, httpStatus, JSON.stringify({ ...body, ...(await readSessionCause()) }), "application/json");
     return;
   }
 

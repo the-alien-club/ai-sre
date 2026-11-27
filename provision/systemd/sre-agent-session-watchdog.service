@@ -20,6 +20,8 @@ StateDirectory=sre-agent-watchdog
 StateDirectoryMode=0750
 UMask=0027
 Environment=SRE_WATCHDOG_URL=http://127.0.0.1:8788/health/session
+# Read only for claudeAiOauth.expiresAt, to name an expired token (scripts/session-watchdog.sh)
+Environment=SRE_CLAUDE_CREDENTIALS=/home/sre-agent/.claude/.credentials.json
 # pm2 talks to the daemon pm2 startup runs for sre-agent (INSTALL.md §11)
 Environment=PM2_HOME=/home/sre-agent/.pm2
 Environment=PATH=/home/sre-agent/.local/share/npm-global/bin:/usr/local/bin:/usr/bin:/bin

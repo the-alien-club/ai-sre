@@ -13,6 +13,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWatchdogRestartsReader } from "../channels/watchdog-restarts.js";
+import { createSessionCauseReader } from "../channels/session-cause.js";
 
 const SCRIPT = "scripts/session-watchdog.sh";
 const URL = "http://127.0.0.1:8788/health/session";
@@ -62,8 +63,14 @@ function watchdog(options: { pm2Exit?: number } = {}) {
   );
   executable(join(bin, "pm2"), `echo "pm2 $*" >> "${fake}/pm2-calls"; exit ${options.pm2Exit ?? 0}`);
 
+  // The Claude credentials, as Claude Code writes them; valid for a day unless a test says otherwise
+  const credentials = join(root, "credentials.json");
+  const token = (expiresAtMs: number) =>
+    writeFileSync(credentials, JSON.stringify({ claudeAiOauth: { accessToken: "a", refreshToken: "r", expiresAt: expiresAtMs, scopes: [] } }));
+  token((T0 + 86400) * 1000);
+
   let clock = T0;
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, STATE_DIRECTORY: state, SRE_WATCHDOG_URL: URL };
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, STATE_DIRECTORY: state, SRE_WATCHDOG_URL: URL, SRE_CLAUDE_CREDENTIALS: credentials };
 
   function answer(kind: Answer) {
     writeFileSync(join(fake, "answer"), kind);
@@ -82,6 +89,8 @@ function watchdog(options: { pm2Exit?: number } = {}) {
   return {
     state,
     answer,
+    token,
+    credentials,
     check,
     at: () => clock,
     advance: (seconds: number) => {
@@ -341,9 +350,9 @@ test("a corrupt first_failure only restarts the window", () => {
   assert.deepEqual(w.restarts(), []);
 });
 
-test("it refuses to run without its URL or state directory", () => {
-  for (const missing of ["SRE_WATCHDOG_URL", "STATE_DIRECTORY"]) {
-    const env: NodeJS.ProcessEnv = { ...process.env, SRE_WATCHDOG_URL: URL, STATE_DIRECTORY: tmpdir() };
+test("it refuses to run without its URL, state directory or credentials path", () => {
+  for (const missing of ["SRE_WATCHDOG_URL", "STATE_DIRECTORY", "SRE_CLAUDE_CREDENTIALS"]) {
+    const env: NodeJS.ProcessEnv = { ...process.env, SRE_WATCHDOG_URL: URL, STATE_DIRECTORY: tmpdir(), SRE_CLAUDE_CREDENTIALS: "/nonexistent" };
     delete env[missing];
     const result = spawnSync("bash", [SCRIPT], { env, encoding: "utf8" });
     assert.notEqual(result.status, 0);
@@ -362,8 +371,81 @@ test("the systemd units run the script every minute as sre-agent, bounded, with 
   assert.match(service, /^StateDirectoryMode=0750$/m);
   assert.match(service, /^UMask=0027$/m);
   assert.match(service, new RegExp(`^Environment=SRE_WATCHDOG_URL=${URL.replace(/[.]/g, "\\.")}$`, "m"));
+  assert.match(service, /^Environment=SRE_CLAUDE_CREDENTIALS=\/home\/sre-agent\/\.claude\/\.credentials\.json$/m);
   assert.match(service, /^TimeoutStartSec=\d+$/m);
   assert.match(timer, /^OnUnitActiveSec=1min$/m);
   assert.match(timer, /^Unit=sre-agent-session-watchdog\.service$/m);
   assert.match(timer, /^WantedBy=timers\.target$/m);
+});
+
+// An expired Claude OAuth token: the 2026-11-11 to 2026-11-26 outage, where every turn answered 401
+// and the watchdog said only never_acked through about 600 restarts.
+
+test("an OAuth token expired and not refreshed is named on every failing check, loudly, and reported", async () => {
+  const w = watchdog();
+  const expired = T0 - 3600;
+  w.token(expired * 1000);
+  w.answer("never_acked");
+
+  const runs = [w.check(), ...w.minutes(6)];
+
+  for (const run of runs) {
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(
+      run.stderr,
+      new RegExp(`^<3>\\[session-watchdog\\] the Claude OAuth access token expired at ${iso(expired)} and was not refreshed: .*claude auth login --claudeai, then pm2 restart sre-agent$`, "m")
+    );
+  }
+  assert.deepEqual(JSON.parse(readFileSync(w.stateFile("session_cause"), "utf8")), { cause: "oauth_expired", since: iso(expired) });
+  assert.deepEqual(w.restarts(), ["pm2 restart sre-agent"], "restarts go on as before, bounded by the cap");
+
+  const read = createSessionCauseReader({ path: w.stateFile("session_cause"), log: assert.fail });
+  assert.deepEqual(await read(), { cause: "oauth_expired", cause_since: iso(expired) });
+});
+
+test("a token that only just expired is not named: a healthy session is about to refresh it", () => {
+  const w = watchdog();
+  w.token((T0 - 600) * 1000);
+  w.answer("stale");
+
+  const run = w.check();
+
+  assert.doesNotMatch(run.stderr, /OAuth/);
+  assert.equal(existsSync(w.stateFile("session_cause")), false);
+});
+
+test("a valid token names no cause on a failing check", () => {
+  const w = watchdog();
+  w.answer("stale");
+
+  const run = w.check();
+
+  assert.doesNotMatch(run.stderr, /OAuth/);
+  assert.equal(existsSync(w.stateFile("session_cause")), false);
+});
+
+test("the cause is cleared once the session answers again", () => {
+  const w = watchdog();
+  w.token((T0 - 3600) * 1000);
+  w.answer("never_acked");
+  w.check();
+  assert.equal(existsSync(w.stateFile("session_cause")), true);
+
+  w.token((T0 + 8 * 3600) * 1000);
+  w.answer("ok");
+  w.minutes(1);
+
+  assert.equal(existsSync(w.stateFile("session_cause")), false);
+});
+
+test("unreadable credentials are logged as an unknown cause, never as a valid token, and restarts go on", () => {
+  const w = watchdog();
+  writeFileSync(w.credentials, "{not json");
+  w.answer("stale");
+
+  const runs = [w.check(), ...w.minutes(6)];
+
+  assert.match(runs[0].stderr, /^<3>\[session-watchdog\] cannot read claudeAiOauth\.expiresAt from .*; whether the Claude OAuth token expired is unknown$/m);
+  assert.equal(existsSync(w.stateFile("session_cause")), false);
+  assert.deepEqual(w.restarts(), ["pm2 restart sre-agent"]);
 });
