@@ -81,7 +81,7 @@ interface FakeBehaviour {
   run?: () => Promise<RundeckExecution>;
   options?: RundeckJobOption[];
   find?: () => Promise<RundeckJob>;
-  timeoutMs?: number | undefined;
+  timeout?: string | number | undefined;
   /** The answers to successive reads of the execution; the last one repeats. A function is called per read. */
   statuses?: Array<string | Error> | (() => Promise<RundeckExecutionStatus>);
   failedStep?: RundeckFailedStep | undefined | Error;
@@ -101,7 +101,7 @@ function fakeRundeck(behaviour: FakeBehaviour = {}): FakeRundeck {
       return behaviour.find ? behaviour.find() : { id: JOB_ID, group, name };
     },
     async jobDefinition(): Promise<RundeckJobDefinition> {
-      return { options: behaviour.options ?? AGENT_JOB_OPTIONS, timeoutMs: "timeoutMs" in behaviour ? behaviour.timeoutMs : 30 * 60 * 1000, steps: JOB_STEPS };
+      return { options: behaviour.options ?? AGENT_JOB_OPTIONS, timeout: "timeout" in behaviour ? behaviour.timeout : "30m", steps: JOB_STEPS };
     },
     async runJob(jobId, options) {
       runs.push({ jobId, options });
@@ -652,7 +652,7 @@ test("an execution that finishes failed with no step to name, or whose step cann
 });
 
 test("an execution that never finishes is followed to the job's timeout plus grace, then reported still running", async () => {
-  const rundeck = skupperRundeck({ statuses: ["running"], timeoutMs: 30 * MINUTE });
+  const rundeck = skupperRundeck({ statuses: ["running"], timeout: "30m" });
   const { remediator, comments, sleeps } = harness(rundeck);
 
   await remediator.handleAlongside(alongside(), FILED);
@@ -668,7 +668,7 @@ test("an execution that never finishes is followed to the job's timeout plus gra
 });
 
 test("a job with no timeout is followed no longer than the agent's own ceiling", async () => {
-  const rundeck = skupperRundeck({ statuses: ["running"], timeoutMs: undefined });
+  const rundeck = skupperRundeck({ statuses: ["running"], timeout: undefined });
   const { remediator, comments, sleeps } = harness(rundeck);
 
   await remediator.handleAlongside(alongside(), FILED);
@@ -809,4 +809,29 @@ test("stage 1 is unchanged: no issue on the record, the execution is not followe
   const record = records.get("0123456789abcdef");
   assert.equal("incident" in (record ?? {}), false);
   assert.equal(record?.pollUntil, undefined);
+});
+
+test("a job timeout the agent cannot read stops a fix alongside, but never a stage-1 run", async () => {
+  const stage1 = fakeRundeck({ timeout: "1h 30m" });
+  assert.equal((await harness(stage1).remediator.handle(alert())).status, "started");
+
+  const unreadable = skupperRundeck({ timeout: "1h 30m" });
+  const { remediator, comments } = harness(unreadable);
+  const result = await remediator.handleAlongside(alongside(), FILED);
+  await remediator.idle();
+
+  assert.equal(result.status, "refused");
+  assert.equal(unreadable.runs.length, 0);
+  assert.match(comments[0].text, /REFUSED before it ran.*timeout cannot be read/);
+});
+
+test("a job whose timeout is 0 (none) is followed to the agent's own ceiling", async () => {
+  const rundeck = skupperRundeck({ statuses: ["running"], timeout: "0" });
+  const { remediator, sleeps } = harness(rundeck);
+
+  await remediator.handleAlongside(alongside(), FILED);
+  await remediator.idle();
+
+  const waited = sleeps.reduce((sum, ms) => sum + ms, 0);
+  assert.ok(waited > 50 * MINUTE && waited <= 60 * MINUTE, `waited ${waited} ms`);
 });

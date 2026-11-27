@@ -30,7 +30,7 @@ import { z } from "zod";
 import type { TicketOutcome } from "./alert-ticket.js";
 import { describeNotRun, describeOutcome, watchExecution, withCommentRetries, type ReportSubject } from "./execution-report.js";
 import type { RemediationOutcome, RemediationRecord } from "./remediation-store.js";
-import { RundeckError, type RundeckClient, type RundeckJobOption } from "./rundeck-client.js";
+import { jobTimeoutMs, RundeckError, type RundeckClient, type RundeckJobOption } from "./rundeck-client.js";
 
 /** The class label sentinel puts on a stage-1 alert of a hop with `remediation`. */
 export const REMEDIABLE_CLASS = "remediable";
@@ -328,6 +328,15 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
       const job = await rundeck.findJob(config.rundeckProject, config.jobGroup, request.action);
       const definition = await rundeck.jobDefinition(job.id);
       checkDefinition(definition.options, request.target);
+      // Read only for a run that will be followed: a timeout the agent cannot bound is a refusal there
+      let jobTimeout: number | undefined;
+      if (record.incident !== undefined) {
+        try {
+          jobTimeout = jobTimeoutMs(definition.timeout);
+        } catch (err) {
+          throw new DefinitionMismatch(`the job's timeout cannot be read, so the run could not be followed: ${errorMessage(err)}`);
+        }
+      }
       const execution = await rundeck.runJob(job.id, {
         target: request.target,
         fingerprint: request.fingerprint,
@@ -337,7 +346,7 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
       record.outcome = "started";
       record.executionId = execution.id;
       record.executionUrl = execution.permalink;
-      if (record.incident !== undefined) record.pollUntil = now() + watchWindow(definition.timeoutMs);
+      if (record.incident !== undefined) record.pollUntil = now() + watchWindow(jobTimeout);
       settle(record);
       log(`[sentinel-remediation] started ${describe(request)}: execution ${execution.id}${execution.permalink ? ` ${execution.permalink}` : ""}`);
       if (record.incident !== undefined) background(() => follow(record), `following execution ${execution.id}`);

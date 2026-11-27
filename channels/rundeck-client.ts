@@ -32,8 +32,8 @@ export interface RundeckJobOption {
 /** What the live job definition says: the options it declares, its own timeout and its step names. */
 export interface RundeckJobDefinition {
   options: RundeckJobOption[];
-  /** The job's wall-clock limit; undefined when the definition sets none. */
-  timeoutMs: number | undefined;
+  /** The job's `timeout` as the definition writes it; undefined when it sets none. Read it with jobTimeoutMs. */
+  timeout: string | number | undefined;
   /** The step descriptions in order, such as `2. breaker`. */
   steps: string[];
 }
@@ -158,6 +158,18 @@ const DURATION_PATTERN = /^(\d+d)?(\d+h)?(\d+m)?(\d+s)?$/;
 const FAILED_STEP_LINES = 5;
 
 /**
+ * The wall-clock limit a job definition declares, in ms; undefined when it declares none (no
+ * `timeout`, or Rundeck's `0`). Only the callers that follow an execution read it: a stage-1 run
+ * does not, so a timeout this cannot read never stops one.
+ * @throws Error when it is not `30m`, `1h30m`, `90s` or a bare number of seconds.
+ */
+export function jobTimeoutMs(timeout: string | number | undefined): number | undefined {
+  if (timeout === undefined || timeout === "") return undefined;
+  const ms = parseRundeckTimeout(timeout);
+  return ms === 0 ? undefined : ms;
+}
+
+/**
  * A Rundeck job timeout: `30m`, `1h30m`, `90s`, or a bare number of seconds.
  * @throws Error when it is none of those, so a definition the client cannot bound is not guessed at.
  */
@@ -248,19 +260,13 @@ export function createRundeckClient(config: RundeckConfig, options: RundeckClien
       const operation = `read job ${jobId}`;
       const raw = await call(operation, "GET", `/job/${encodeURIComponent(jobId)}?format=json`);
       const [definition] = parse(operation, JobDefinition, raw);
-      let timeoutMs: number | undefined;
-      try {
-        timeoutMs = definition.timeout === undefined || definition.timeout === "" ? undefined : parseRundeckTimeout(definition.timeout);
-      } catch (err) {
-        throw new RundeckError(operation, 0, undefined, err instanceof Error ? err.message : String(err));
-      }
       return {
         options: (definition.options ?? []).map((option) => ({
           name: option.name,
           enforced: option.enforced === true,
           values: option.values ?? [],
         })),
-        timeoutMs,
+        timeout: definition.timeout,
         steps: (definition.sequence?.commands ?? []).map((command) => command.description ?? ""),
       };
     },

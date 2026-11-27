@@ -7,7 +7,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createRundeckClient, parseRundeckTimeout, readRundeckConfig, RundeckError, type FetchLike } from "./rundeck-client.js";
+import { createRundeckClient, jobTimeoutMs, parseRundeckTimeout, readRundeckConfig, RundeckError, type FetchLike } from "./rundeck-client.js";
 import { OperationTimeoutError } from "./with-timeout.js";
 
 const CONFIG = { baseUrl: "http://10.66.0.1:30440", apiToken: "agent-token" };
@@ -98,18 +98,28 @@ test("jobDefinition reads the declared options, the timeout and the step names",
       { name: "target", enforced: true, values: ["platform-prod/signoz/signoz-k8s-infra-otel-agent"] },
       { name: "fingerprint", enforced: false, values: [] },
     ],
-    timeoutMs: 30 * 60 * 1000,
+    timeout: "30m",
     steps: ["1. preconditions", "2. breaker", ""],
   });
   assert.equal(calls[0].url, `http://10.66.0.1:30440/api/60/job/${JOB_ID}?format=json`);
 });
 
-test("a job with no timeout reports none, and one the client cannot read is an error", async () => {
+test("the definition carries the timeout as written, so an unreadable one does not fail reading the job", async () => {
   const none = createRundeckClient(CONFIG, { fetch: stubFetch(200, [{ id: JOB_ID }]), timeoutMs: 1000 });
-  assert.equal((await none.jobDefinition(JOB_ID)).timeoutMs, undefined);
+  assert.equal((await none.jobDefinition(JOB_ID)).timeout, undefined);
 
-  const odd = createRundeckClient(CONFIG, { fetch: stubFetch(200, [{ id: JOB_ID, timeout: "${option.t}" }]), timeoutMs: 1000 });
-  await assert.rejects(odd.jobDefinition(JOB_ID), /cannot read the job timeout/);
+  const odd = createRundeckClient(CONFIG, { fetch: stubFetch(200, [{ id: JOB_ID, timeout: "1h 30m" }]), timeoutMs: 1000 });
+  assert.equal((await odd.jobDefinition(JOB_ID)).timeout, "1h 30m");
+});
+
+test("jobTimeoutMs reads a declared timeout, treats none and 0 as no timeout, and refuses what it cannot read", () => {
+  assert.equal(jobTimeoutMs("30m"), 1_800_000);
+  assert.equal(jobTimeoutMs(undefined), undefined);
+  assert.equal(jobTimeoutMs(""), undefined);
+  assert.equal(jobTimeoutMs("0"), undefined);
+  assert.equal(jobTimeoutMs(0), undefined);
+  assert.throws(() => jobTimeoutMs("1h 30m"), /cannot read the job timeout/);
+  assert.throws(() => jobTimeoutMs("${option.t}"), /cannot read the job timeout/);
 });
 
 test("job timeouts parse as Rundeck writes them", () => {
