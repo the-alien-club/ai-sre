@@ -180,7 +180,9 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
   for (const alert of payload.alerts) {
     if (remediable.has(alert)) continue;
     const status = alert.status ?? payload.status;
-    const verdict = dedupe.claim({ fingerprint: alert.fingerprint, status, startsAt: alert.startsAt });
+    // A firing sentinel alert waits on Jira before its push; its claim reaches the disk after it
+    const filesIssue = status === "firing" && Boolean(alert.labels?.sentinel_class);
+    const verdict = dedupe.claim({ fingerprint: alert.fingerprint, status, startsAt: alert.startsAt }, { deferPersist: filesIssue });
     if (verdict.kind === "duplicate") {
       duplicates++;
       log(`[signoz-webhook] dropped duplicate alert ${describeAlert(alert, status)}: first accepted ${seconds(verdict.ageMs)} ago`);
@@ -258,6 +260,7 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
   }
 
   const { failed } = await pushGroup(toPush, payload.status, { dedupe, push, log }, ticket);
+  dedupe.flush();
 
   // A re-send is the only retry a failed filing gets: the group's issue is filed now if it still has
   // none, and the fix starts with it (the remediator's own record stops a second run). Skipped when

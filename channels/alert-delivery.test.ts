@@ -872,3 +872,38 @@ test("a re-sent alert whose group already has its issue costs no Jira call and s
   assert.equal(jira.created.length, 1);
   assert.equal(h.fixes.length, 1);
 });
+
+test("a restart while the issue is being filed does not turn the alert's retry into a dropped duplicate", async () => {
+  const path = join(mkdtempSync(join(tmpdir(), "alert-delivery-")), "alert-dedupe.json");
+  const clock = Date.parse("2026-10-28T09:00:00Z");
+  let release: () => void = () => {};
+  const slow: AlertTicketer = { ticketFor: () => new Promise((resolve) => (release = () => resolve(undefined))) };
+  const common = { remediate: () => {}, fixAlongside: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
+  const pushedAfter: AlertmanagerAlert[] = [];
+
+  const filing = deliverAlerts(groupPayload([alert(HOP_DOWN)], "am-s"), { ...common, ticketer: slow, dedupe: createAlertDedupe({ path, now: () => clock }), push: async () => {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  // The process dies here: a new one reads the file the old one wrote so far
+  const after = await deliverAlerts(groupPayload([alert(HOP_DOWN)], "am-r"), {
+    ...common,
+    ticketer: NO_TICKETS,
+    dedupe: createAlertDedupe({ path, now: () => clock + 20_000 }),
+    push: async (a) => void pushedAfter.push(...a),
+  });
+  release();
+  await filing;
+
+  assert.equal(after.counts.duplicates, 0);
+  assert.equal(pushedAfter.length, 1, "the retry reaches the session");
+});
+
+test("the claim is on disk once the push is done", async () => {
+  const path = join(mkdtempSync(join(tmpdir(), "alert-delivery-")), "alert-dedupe.json");
+  const clock = Date.parse("2026-10-28T09:00:00Z");
+  const common = { remediate: () => {}, fixAlongside: () => {}, ticketer: NO_TICKETS, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
+
+  await deliverAlerts(groupPayload([alert(HOP_DOWN)], "am-s"), { ...common, dedupe: createAlertDedupe({ path, now: () => clock }), push: async () => {} });
+  const again = await deliverAlerts(groupPayload([alert(HOP_DOWN)], "am-s"), { ...common, dedupe: createAlertDedupe({ path, now: () => clock }), push: async () => {} });
+
+  assert.equal(again.counts.duplicates, 1);
+});

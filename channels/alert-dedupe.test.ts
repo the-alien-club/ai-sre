@@ -154,3 +154,21 @@ test("a file that cannot be written is reported as an error, and the keys still 
   assert.equal(dedupe.claim(identity("a")).kind, "duplicate");
   assert.ok(logs.some((line) => /ERROR: failed to persist held keys/.test(line)));
 });
+
+test("a claim made with deferPersist is held in memory at once but reaches the disk only on flush", () => {
+  const path = join(mkdtempSync(join(tmpdir(), "alert-dedupe-")), "alert-dedupe.json");
+  const dedupe = createAlertDedupe({ path });
+
+  assert.equal(dedupe.claim(identity("a"), { deferPersist: true }).kind, "first");
+  assert.equal(dedupe.claim(identity("a")).kind, "duplicate", "a concurrent copy is still a duplicate");
+  assert.equal(createAlertDedupe({ path }).claim(identity("a")).kind, "first", "a process that died here left no key");
+
+  dedupe.flush();
+  assert.equal(createAlertDedupe({ path }).claim(identity("a")).kind, "duplicate");
+});
+
+test("flush with nothing deferred writes nothing", () => {
+  const path = join(mkdtempSync(join(tmpdir(), "alert-dedupe-")), "alert-dedupe.json");
+  createAlertDedupe({ path }).flush();
+  assert.throws(() => readFileSync(path), /ENOENT/);
+});
