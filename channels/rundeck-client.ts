@@ -1,4 +1,4 @@
-// A minimal Rundeck API client: the three calls the sentinel remediation path needs.
+// A minimal Rundeck API client: the calls the sentinel remediation path needs.
 //
 // Rundeck runs on VM-A (sentinel, SDS-1000) and serves plain HTTP on NodePort 30440, reached
 // only over the WireGuard link between VM-A and this VM. The agent's token (role `sre-agent`)
@@ -29,6 +29,27 @@ export interface RundeckJobOption {
   values: string[];
 }
 
+/** What the live job definition says: the options it declares, its own timeout and its step names. */
+export interface RundeckJobDefinition {
+  options: RundeckJobOption[];
+  /** The job's wall-clock limit; undefined when the definition sets none. */
+  timeoutMs: number | undefined;
+  /** The step descriptions in order, such as `2. breaker`. */
+  steps: string[];
+}
+
+export interface RundeckExecutionStatus {
+  /** Rundeck's status word: running, scheduled, succeeded, failed, aborted, timedout, failed-with-retry, other. */
+  status: string;
+}
+
+export interface RundeckFailedStep {
+  /** 1-based position in the job's sequence. */
+  number: number;
+  /** The last lines the step logged, oldest first. */
+  output: string[];
+}
+
 export interface RundeckExecution {
   id: number;
   permalink: string | undefined;
@@ -37,10 +58,14 @@ export interface RundeckExecution {
 export interface RundeckClient {
   /** The one job with exactly this group and name. @throws RundeckError when there is not exactly one. */
   findJob(project: string, group: string, name: string): Promise<RundeckJob>;
-  /** The options the job declares, as its live definition has them. */
-  jobOptions(jobId: string): Promise<RundeckJobOption[]>;
+  /** The job as its live definition has it. */
+  jobDefinition(jobId: string): Promise<RundeckJobDefinition>;
   /** Starts the job with exactly these options and returns the execution Rundeck created. */
   runJob(jobId: string, options: Record<string, string>): Promise<RundeckExecution>;
+  /** Where an execution stands now. */
+  execution(executionId: number): Promise<RundeckExecutionStatus>;
+  /** The first step of a finished execution that failed, with its last log lines; undefined when none did. */
+  failedStep(executionId: number): Promise<RundeckFailedStep | undefined>;
 }
 
 export class RundeckError extends Error {
@@ -106,6 +131,8 @@ const JobListing = z.array(z.object({ id: z.string().min(1), group: z.string().n
 const JobDefinition = z
   .array(
     z.object({
+      timeout: z.union([z.string(), z.number()]).optional(),
+      sequence: z.object({ commands: z.array(z.object({ description: z.string().optional() })).optional() }).optional(),
       options: z
         .array(
           z.object({
@@ -119,7 +146,29 @@ const JobDefinition = z
   )
   .length(1);
 const ExecutionStarted = z.object({ id: z.number().int().positive(), permalink: z.string().optional() });
+const ExecutionInfo = z.object({ status: z.string().min(1) });
+const ExecutionState = z.object({
+  steps: z.array(z.object({ stepctx: z.string(), executionState: z.string() })),
+});
+const StepOutput = z.object({ entries: z.array(z.object({ log: z.string() })) });
 const ErrorBody = z.object({ errorCode: z.string().optional(), message: z.string().optional() });
+
+const DURATION_UNITS: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 };
+const DURATION_PATTERN = /^(\d+d)?(\d+h)?(\d+m)?(\d+s)?$/;
+const FAILED_STEP_LINES = 5;
+
+/**
+ * A Rundeck job timeout: `30m`, `1h30m`, `90s`, or a bare number of seconds.
+ * @throws Error when it is none of those, so a definition the client cannot bound is not guessed at.
+ */
+export function parseRundeckTimeout(value: string | number): number {
+  if (typeof value === "number") return value * 1000;
+  const text = value.trim();
+  if (/^\d+$/.test(text)) return Number(text) * 1000;
+  const match = DURATION_PATTERN.exec(text);
+  if (text === "" || match === null) throw new Error(`cannot read the job timeout ${JSON.stringify(value)}`);
+  return match.slice(1).reduce((total, part) => (part === undefined ? total : total + Number(part.slice(0, -1)) * DURATION_UNITS[part.slice(-1)]), 0);
+}
 
 export function createRundeckClient(config: RundeckConfig, options: RundeckClientOptions): RundeckClient {
   const { fetch: fetchImpl = globalThis.fetch, timeoutMs } = options;
@@ -195,15 +244,25 @@ export function createRundeckClient(config: RundeckConfig, options: RundeckClien
       return { id: job.id, group, name };
     },
 
-    async jobOptions(jobId) {
+    async jobDefinition(jobId) {
       const operation = `read job ${jobId}`;
       const raw = await call(operation, "GET", `/job/${encodeURIComponent(jobId)}?format=json`);
       const [definition] = parse(operation, JobDefinition, raw);
-      return (definition.options ?? []).map((option) => ({
-        name: option.name,
-        enforced: option.enforced === true,
-        values: option.values ?? [],
-      }));
+      let timeoutMs: number | undefined;
+      try {
+        timeoutMs = definition.timeout === undefined || definition.timeout === "" ? undefined : parseRundeckTimeout(definition.timeout);
+      } catch (err) {
+        throw new RundeckError(operation, 0, undefined, err instanceof Error ? err.message : String(err));
+      }
+      return {
+        options: (definition.options ?? []).map((option) => ({
+          name: option.name,
+          enforced: option.enforced === true,
+          values: option.values ?? [],
+        })),
+        timeoutMs,
+        steps: (definition.sequence?.commands ?? []).map((command) => command.description ?? ""),
+      };
     },
 
     async runJob(jobId, jobOptions) {
@@ -211,6 +270,28 @@ export function createRundeckClient(config: RundeckConfig, options: RundeckClien
       const raw = await call(operation, "POST", `/job/${encodeURIComponent(jobId)}/run`, { options: jobOptions });
       const execution = parse(operation, ExecutionStarted, raw);
       return { id: execution.id, permalink: execution.permalink };
+    },
+
+    async execution(executionId) {
+      const operation = `read execution ${executionId}`;
+      const raw = await call(operation, "GET", `/execution/${executionId}`);
+      return { status: parse(operation, ExecutionInfo, raw).status };
+    },
+
+    async failedStep(executionId) {
+      const stateOperation = `read state of execution ${executionId}`;
+      const state = parse(stateOperation, ExecutionState, await call(stateOperation, "GET", `/execution/${executionId}/state`));
+      const failed = state.steps.find((step) => step.executionState === "FAILED");
+      if (failed === undefined) return undefined;
+      const number = Number(failed.stepctx);
+      if (!Number.isInteger(number) || number < 1) {
+        throw new RundeckError(stateOperation, 0, undefined, `unexpected step context ${JSON.stringify(failed.stepctx)}`);
+      }
+
+      const outputOperation = `read output of step ${number} of execution ${executionId}`;
+      const query = new URLSearchParams({ format: "json", lastlines: String(FAILED_STEP_LINES) });
+      const output = parse(outputOperation, StepOutput, await call(outputOperation, "GET", `/execution/${executionId}/output/step/${failed.stepctx}?${query}`));
+      return { number, output: output.entries.map((entry) => entry.log) };
     },
   };
 }
