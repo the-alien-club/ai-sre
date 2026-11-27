@@ -14,6 +14,9 @@ import { createAlertDedupe, DEDUPE_TTL_MS } from "./alert-dedupe.js";
 import type { LiveThread, ResolvedReplier } from "./resolved-reply.js";
 import { createFlapHold, FLAP_HOLD_MS } from "./alert-hold.js";
 import { deliverAlerts, releaseHeldAlerts, type AlertmanagerAlert, type AlertmanagerPayload } from "./alert-delivery.js";
+import type { AlertTicketer, TicketOutcome } from "./alert-ticket.js";
+
+const NO_TICKETS: AlertTicketer = { ticketFor: async () => undefined };
 
 const STARTS_AT = "2026-10-28T08:40:00.123456789Z";
 
@@ -50,7 +53,17 @@ function payload(alerts: AlertmanagerAlert[], from: "am-s" | "am-r"): Alertmanag
 /** The live escalation threads the harness knows, by fingerprint. */
 const THREAD: LiveThread = { channel: "C0SRE", threadTs: "1700000000.000100", alertName: "High Error Rate", environment: "prod" };
 
-function harness(options: { failPushes?: number; threads?: Record<string, LiveThread>; failReplies?: number; holdPath?: string; deferStart?: boolean } = {}) {
+function harness(
+  options: {
+    failPushes?: number;
+    threads?: Record<string, LiveThread>;
+    failReplies?: number;
+    holdPath?: string;
+    deferStart?: boolean;
+    /** What the ticketer answers; none by default. */
+    ticket?: TicketOutcome;
+  } = {}
+) {
   let clock = Date.parse("2026-10-28T09:00:00Z");
   let failuresLeft = options.failPushes ?? 0;
   let replyFailuresLeft = options.failReplies ?? 0;
@@ -59,6 +72,9 @@ function harness(options: { failPushes?: number; threads?: Record<string, LiveTh
   /** One entry per push to the session: the alerts that message listed. */
   const pushes: AlertmanagerAlert[][] = [];
   const remediated: AlertmanagerAlert[] = [];
+  const ticketAsks: Array<{ groupKey: string | undefined; alerts: AlertmanagerAlert[] }> = [];
+  const fixes: Array<{ alert: AlertmanagerAlert; ticket: TicketOutcome | undefined }> = [];
+  const pushedTickets: Array<TicketOutcome | undefined> = [];
   const logs: string[] = [];
   const dedupe = createAlertDedupe({ now: () => clock });
   const timers: Array<{ at: number; fn: () => void; cancelled: boolean }> = [];
@@ -88,7 +104,8 @@ function harness(options: { failPushes?: number; threads?: Record<string, LiveTh
     dedupe,
     flapHold,
     resolvedReplier,
-    push: async (sent: AlertmanagerAlert[] | AlertmanagerAlert) => {
+    push: async (sent: AlertmanagerAlert[] | AlertmanagerAlert, _status?: unknown, ticket?: TicketOutcome) => {
+      pushedTickets.push(ticket);
       if (failuresLeft > 0) {
         failuresLeft--;
         throw new Error("agent notification timed out after 10000 ms");
@@ -100,6 +117,18 @@ function harness(options: { failPushes?: number; threads?: Record<string, LiveTh
     remediate: (a: AlertmanagerAlert) => {
       remediated.push(a);
     },
+    ticketer:
+      options.ticket === undefined
+        ? NO_TICKETS
+        : {
+            ticketFor: async (groupKey: string | undefined, alerts: AlertmanagerAlert[]) => {
+              ticketAsks.push({ groupKey, alerts });
+              return options.ticket;
+            },
+          },
+    fixAlongside: (alert: AlertmanagerAlert, ticket: TicketOutcome | undefined) => {
+      fixes.push({ alert, ticket });
+    },
     log: (line: string) => logs.push(line),
   };
   const start = () => flapHold.start((alerts, groupStatus) => releaseHeldAlerts(alerts, groupStatus, deps));
@@ -107,6 +136,9 @@ function harness(options: { failPushes?: number; threads?: Record<string, LiveTh
   return {
     pushed,
     pushes,
+    pushedTickets,
+    ticketAsks,
+    fixes,
     replies,
     remediated,
     logs,
@@ -203,7 +235,7 @@ test("a restart does not re-push: a fresh dedupe on the same file drops the re-s
   const clock = Date.parse("2026-10-28T09:00:00Z");
   const pushedBefore: AlertmanagerAlert[] = [];
   const pushedAfter: AlertmanagerAlert[] = [];
-  const common = { remediate: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
+  const common = { remediate: () => {}, ticketer: NO_TICKETS, fixAlongside: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
 
   await deliverAlerts(payload([alert()], "am-s"), {
     ...common,
@@ -638,4 +670,88 @@ test("a held alert whose push fails after the hold releases its key, so the next
   assert.ok(h.logs.some((line) => line.includes("could not push alert")));
   assert.equal(repeat.counts.duplicates, 0);
   assert.equal(h.flapHold.size(), 1);
+});
+
+
+// -- SDS issue at creation, and the fix alongside it ---------------------------------
+
+const FILED: TicketOutcome = { status: "filed", issueKey: "SDS-1234", url: "https://example.atlassian.net/browse/SDS-1234", created: true, warning: undefined };
+const HOP_DOWN = {
+  labels: { alertname: "Hop down: skupper_link", severity: "ticket", sentinel_class: "hop", hop: "skupper_link", environment: "dev" },
+};
+const ALONGSIDE_LABELS = {
+  ...HOP_DOWN.labels,
+  sentinel_fix: "alongside",
+  sentinel_action: "restart_skupper_controller",
+  sentinel_target: "platform-dev/infrastructure/skupper-controller",
+};
+
+test("the ticketer is asked once per notification, with the group key and the firing alerts, before the push", async () => {
+  const h = harness({ ticket: FILED });
+
+  await h.deliver({ ...payload([alert(HOP_DOWN)], "am-s"), groupKey: '{}/{sentinel_class="hop"}:{hop="skupper_link"}' });
+
+  assert.equal(h.ticketAsks.length, 1);
+  assert.equal(h.ticketAsks[0].groupKey, '{}/{sentinel_class="hop"}:{hop="skupper_link"}');
+  assert.equal(h.ticketAsks[0].alerts.length, 1);
+  assert.deepEqual(h.pushedTickets, [FILED]);
+});
+
+test("a copy of the group dropped as a duplicate never reaches the ticketer", async () => {
+  const h = harness({ ticket: FILED });
+
+  await h.deliver(payload([alert(HOP_DOWN)], "am-s"));
+  await h.deliver(payload([alert(HOP_DOWN)], "am-r"));
+
+  assert.equal(h.ticketAsks.length, 1);
+  assert.equal(h.pushes.length, 1);
+});
+
+test("a resolve is not ticketed", async () => {
+  const h = harness({ ticket: FILED, threads: { a1b2c3d4e5f60718: THREAD } });
+
+  await h.deliver(payload([alert({ ...HOP_DOWN, ...RESOLVED })], "am-s"));
+
+  assert.equal(h.ticketAsks.length, 0);
+});
+
+test("a failed filing is logged, and the alert is still pushed with the failure", async () => {
+  const failed: TicketOutcome = { status: "failed", reason: "Jira search failed with HTTP 503" };
+  const h = harness({ ticket: failed });
+
+  const result = await h.deliver(payload([alert(HOP_DOWN)], "am-s"));
+
+  assert.equal(result.httpStatus, 200);
+  assert.equal(h.pushes.length, 1);
+  assert.deepEqual(h.pushedTickets, [failed]);
+  assert.ok(h.logs.some((line) => line.includes("ERROR: no SDS issue") && line.includes("HTTP 503")));
+});
+
+test("a fix-alongside alert is handed to the fixer with the ticket, and still pushed", async () => {
+  const h = harness({ ticket: FILED });
+
+  await h.deliver(payload([alert({ labels: ALONGSIDE_LABELS })], "am-s"));
+
+  assert.equal(h.fixes.length, 1);
+  assert.equal(h.fixes[0].alert.labels.sentinel_action, "restart_skupper_controller");
+  assert.deepEqual(h.fixes[0].ticket, FILED);
+  assert.equal(h.pushes.length, 1);
+  assert.equal(h.remediated.length, 0, "it is not a stage-1 remediable alert");
+});
+
+test("a fix-alongside alert with no ticket outcome is still handed to the fixer, which refuses it loudly", async () => {
+  const h = harness();
+
+  await h.deliver(payload([alert({ labels: ALONGSIDE_LABELS })], "am-s"));
+
+  assert.equal(h.fixes.length, 1);
+  assert.equal(h.fixes[0].ticket, undefined);
+});
+
+test("an ordinary alert is not handed to the fixer", async () => {
+  const h = harness({ ticket: FILED });
+
+  await h.deliver(payload([alert(HOP_DOWN)], "am-s"));
+
+  assert.equal(h.fixes.length, 0);
 });

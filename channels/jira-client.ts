@@ -1,9 +1,10 @@
-// A minimal Jira Cloud REST v3 client: the three calls the Trivy channel needs.
+// A minimal Jira Cloud REST v3 client: search, create issue and comment.
 //
-// The agent had no Jira path of its own. The only Jira writer on the platform is sentinel's
-// Alertmanager (AM-R) receiver, whose credentials are mounted into that pod and which only
-// files alert groups; it cannot be reused from this VM. So this is a small client over
-// fetch, with the credentials required from the environment and every call bounded.
+// The agent owns Jira for the SDS issues it files: the Trivy channel's one ticket per image, and
+// the signoz channel's one issue per ticket-kind alert group with the outcome of its fix as a
+// comment. Sentinel's Alertmanagers write nothing to Jira (Leo's 10-28 rule), and Rundeck holds no
+// Jira credential. So this is a small client over fetch, with the credentials required from the
+// environment and every call bounded.
 
 import { z } from "zod";
 import { OperationTimeoutError } from "./with-timeout.js";

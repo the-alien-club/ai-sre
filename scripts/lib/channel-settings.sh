@@ -10,12 +10,14 @@
 # the session that is running is left alone. Since 0.5.0 the SigNoz channel needs the Rundeck
 # endpoint and token for sentinel's remediable alerts, which a VM upgraded in place lacks too.
 # Since 0.9.0 the Slack channel needs SRE_KEDB_APPROVERS for the runbook learning loop.
+# Since 0.12.0 the SigNoz channel also files the SDS issue of a ticket-kind alert group (the
+# same Jira credentials the Trivy channel uses).
 #
 # Presence only: each channel still validates the values itself. channel-settings.test.ts
 # keeps this list in step with what the channels require.
 
 REQUIRED_CHANNEL_SETTINGS=(
-  # signoz-webhook; it runs sentinel's remediable alerts on VM-A's Rundeck itself
+  # signoz-webhook; it runs sentinel's remediable alerts on VM-A's Rundeck itself; and files SDS issues in Jira (JIRA_* below)
   SIGNOZ_WEBHOOK_TOKEN
   RUNDECK_URL
   RUNDECK_API_TOKEN

@@ -9,6 +9,7 @@
 
 import { randomBytes } from "node:crypto";
 import type { AlertmanagerAlert } from "./alert-delivery.js";
+import type { TicketOutcome } from "./alert-ticket.js";
 import { formatKedbBlock, kedbMeta, type KedbMatch } from "./kedb-index.js";
 
 export function formatAlertContent(alert: AlertmanagerAlert, groupStatus: string): string {
@@ -120,7 +121,41 @@ function highestSeverity(alerts: AlertmanagerAlert[]): string {
  * its own KEDB block, so the agent triages them one by one. The kedb_* meta belongs to a single
  * match and is left out of a group's meta: the blocks in the content carry it per alert.
  */
-export function composeGroupEvent(items: Array<{ alert: AlertmanagerAlert; kedb: KedbMatch }>, groupStatus: string): AlertEvent {
+export function composeGroupEvent(items: Array<{ alert: AlertmanagerAlert; kedb: KedbMatch }>, groupStatus: string, ticket?: TicketOutcome): AlertEvent {
+  const event = composeGroupBody(items, groupStatus);
+  return ticket === undefined ? event : withTicket(event, ticket);
+}
+
+/** One line, for text that is not ours (an error message from Jira can hold anything). */
+function singleLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * The SDS issue block, after everything else: written by this channel, so outside the untrusted
+ * payload, with the failure reason (which can quote Jira's answer) flattened to one line.
+ */
+function withTicket(event: AlertEvent, ticket: TicketOutcome): AlertEvent {
+  if (ticket.status === "failed") {
+    const block = [
+      "--- SDS issue (this channel) ---",
+      `FAILED to file the SDS issue for this alert: ${singleLine(ticket.reason)}`,
+      "The alert was still delivered. No fix alongside the ticket runs without an issue; file the issue by hand if one is needed.",
+      "--- end SDS issue ---",
+    ].join("\n");
+    return { content: `${event.content}\n\n${block}`, meta: { ...event.meta, sds_issue: "none", sds_issue_error: "true" } };
+  }
+  const block = [
+    "--- SDS issue (this channel) ---",
+    `${ticket.created ? "Filed" : "Found the open"} issue ${ticket.issueKey} for this alert's group: ${ticket.url}`,
+    ...(ticket.warning ? [`Warning: ${singleLine(ticket.warning)}`] : []),
+    "Comment findings on it rather than filing another.",
+    "--- end SDS issue ---",
+  ].join("\n");
+  return { content: `${event.content}\n\n${block}`, meta: { ...event.meta, sds_issue: ticket.issueKey } };
+}
+
+function composeGroupBody(items: Array<{ alert: AlertmanagerAlert; kedb: KedbMatch }>, groupStatus: string): AlertEvent {
   if (items.length === 0) throw new RangeError("a group event needs at least one alert");
   if (items.length === 1) return composeAlertEvent(items[0].alert, groupStatus, items[0].kedb);
 

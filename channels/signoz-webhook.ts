@@ -15,6 +15,10 @@
 //
 // Sentinel's stage-1 `remediable` alerts (sentinel_class=remediable) never reach the session:
 // this server runs the Rundeck job they name itself, deterministically (sentinel-remediation.ts).
+// A firing alert of a ticket kind (sentinel's generated/rundeck/incidents.json) gets its SDS issue
+// found or filed here first, one per Alertmanager group (alert-ticket.ts), and the session is told
+// its key; when that alert also asks sentinel_fix="alongside", its fix runs with that key and the
+// outcome is commented on the issue.
 // Both sentinel Alertmanagers deliver every alert; the second copy is dropped here
 // (alert-dedupe.ts), and so is every repeat_interval re-send of an episode. A heartbeat round trip through the session proves it still answers
 // (session-heartbeat.ts).
@@ -47,6 +51,10 @@ import { createSlackPostClient, createSlackPoster, type SlackPoster } from "./sl
 import { createAlertPayloadStore } from "./alert-payload-store.js";
 import { requireLoopbackHost } from "./bind-address.js";
 import { createKedbLookup, DEFAULT_KEDB_DIR } from "./kedb-index.js";
+import type { TicketOutcome } from "./alert-ticket.js";
+import { createAlertTicketStore } from "./alert-ticket-store.js";
+import { createAlertTicketer, DEFAULT_SENTINEL_DIR, readTicketKinds } from "./alert-ticket.js";
+import { adfDocument, createJiraClient, readJiraConfig } from "./jira-client.js";
 import { createRemediationStore } from "./remediation-store.js";
 import { readBodyWithLimit, RequestBodyTooLarge } from "./request-body.js";
 import { createRundeckClient, readRundeckConfig } from "./rundeck-client.js";
@@ -67,6 +75,10 @@ const MAX_BODY_BYTES = 1024 * 1024;
 // Sentinel remediation: Rundeck on VM-A over WireGuard, required (no default for either)
 const RUNDECK = readRundeckConfig(process.env);
 const REMEDIATION = readRemediationConfig(DEFAULT_REMEDIATION_CONFIG_PATH);
+// Jira, the same account the Trivy channel files with: the SDS issue of each ticket-kind alert group
+const JIRA = readJiraConfig(process.env);
+// The read-only sentinel clone the KEDB's auto_fix check reads too; its incidents.json lists the ticket kinds
+const SENTINEL_DIR = process.env.SRE_SENTINEL_DIR ?? DEFAULT_SENTINEL_DIR;
 // Same data/ directory as slack-sre.ts, trivy-webhook.ts and incidents.db
 const DATA_DIR = process.env.SRE_DATA_DIR ?? join(dirname(dirname(resolve(fileURLToPath(import.meta.url)))), "data");
 // The session watchdog's restart record (scripts/session-watchdog.sh), reported by /health/session
@@ -80,17 +92,37 @@ const KEDB_DIR = process.env.SRE_KEDB_DIR ?? DEFAULT_KEDB_DIR;
 // returns as soon as Rundeck has queued the execution; the job itself runs for up to 30 min.
 const RUNDECK_TIMEOUT_MS = 10 * 1000;
 const AGENT_NOTIFY_TIMEOUT_MS = 10 * 1000;
+// Each Jira call. Filing is a search and maybe a create, and it runs before the push, so the whole
+// of it is capped too: an Alertmanager that waits longer than that retries the notification.
+const JIRA_TIMEOUT_MS = 5 * 1000;
+const TICKET_BUDGET_MS = 9 * 1000;
+const SENTINEL_READ_TIMEOUT_MS = 2 * 1000;
 const SLACK_TIMEOUT_MS = 20 * 1000;
 // A KEDB lookup is two file reads, plus a reload of a few dozen small files when HEAD moved
 const KEDB_LOOKUP_TIMEOUT_MS = 2 * 1000;
 
 const remediationStore = createRemediationStore({ path: join(DATA_DIR, "sentinel-remediations.json") });
 const remediationRecords = remediationStore.load();
+const jira = createJiraClient(JIRA, { timeoutMs: JIRA_TIMEOUT_MS });
 const remediator = createRemediator({
   config: REMEDIATION,
   rundeck: createRundeckClient(RUNDECK, { timeoutMs: RUNDECK_TIMEOUT_MS }),
   records: remediationRecords,
   persist: () => remediationStore.save(remediationRecords),
+  alongside: {
+    comment: (issueKey, text) => jira.addComment(issueKey, adfDocument([{ paragraph: text }])),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  },
+});
+
+const alertTicketStore = createAlertTicketStore({ path: join(DATA_DIR, "alert-tickets.json") });
+const alertTicketRecords = alertTicketStore.load();
+const alertTicketer = createAlertTicketer({
+  jira,
+  records: alertTicketRecords,
+  persist: () => alertTicketStore.save(alertTicketRecords),
+  loadKinds: () => readTicketKinds(SENTINEL_DIR, SENTINEL_READ_TIMEOUT_MS),
+  budgetMs: TICKET_BUDGET_MS,
 });
 
 // Held keys persist: the nightly restart must not re-push every still-firing alert
@@ -155,6 +187,13 @@ When you receive an alert:
 2. DIAGNOSE: Use kubectl to inspect affected pods, deployments, events, logs
 3. DECIDE: Is this a quick fix you can handle, or does it need CTO escalation?
 4. ACT: Either fix it (if safe) or escalate via the slack-sre reply tool
+
+An alert event may end with an "--- SDS issue (this channel) ---" block (meta sds_issue): the channel filed, or
+found, the one SDS issue of the alert's Alertmanager group and its key is there. Comment your findings on that
+issue; do not file another for the same group. If the block says filing FAILED (meta sds_issue_error), the alert
+still needs you: say so in your summary, and file the issue by hand if one is warranted. An alert labelled
+sentinel_fix="alongside" has its fix run by the channel with that issue key, and the channel comments the outcome
+on the issue: do not run it yourself.
 
 Sentinel's stage-1 alerts labelled sentinel_class="remediable" never reach you: this channel runs the Rundeck job
 they name itself, and the job reports to #alerts-ops. If it does not fix the problem, sentinel's stage 2 alert
@@ -226,14 +265,14 @@ await mcp.connect(new StdioServerTransport());
 
 // One session message for the alerts of one notification. Never fails on its own account:
 // retain() and lookup() never reject, and retain() is not awaited.
-async function pushToSession(alerts: AlertmanagerAlert[], groupStatus: AlertmanagerPayload["status"]): Promise<void> {
+async function pushToSession(alerts: AlertmanagerAlert[], groupStatus: AlertmanagerPayload["status"], ticket?: TicketOutcome): Promise<void> {
   const items = await Promise.all(
     alerts.map(async (alert) => {
       void alertPayloads.retain(alert, groupStatus);
       return { alert, kedb: await kedb.lookup(alert) };
     })
   );
-  const event = composeGroupEvent(items, groupStatus);
+  const event = composeGroupEvent(items, groupStatus, ticket);
   await withTimeout(
     mcp.notification({ method: "notifications/claude/channel", params: { content: event.content, meta: event.meta } }),
     AGENT_NOTIFY_TIMEOUT_MS,
@@ -316,6 +355,10 @@ const httpServer = createServer(async (req, res) => {
     remediate: (alert) => {
       remediator.handle(alert).catch((err: unknown) => console.error(`[signoz-webhook] remediation failed unexpectedly: ${errorMessage(err)}`));
     },
+    ticketer: alertTicketer,
+    fixAlongside: (alert, ticket) => {
+      remediator.handleAlongside(alert, ticket).catch((err: unknown) => console.error(`[signoz-webhook] fix alongside failed unexpectedly: ${errorMessage(err)}`));
+    },
     push: pushToSession,
   });
 
@@ -330,4 +373,6 @@ httpServer.listen(PORT, HOST, () => {
   );
   heartbeat.start();
   void alertPayloads.prune();
+  // Fixes a restart interrupted: follow their runs on, post the comments that were not posted
+  remediator.resume();
 });
