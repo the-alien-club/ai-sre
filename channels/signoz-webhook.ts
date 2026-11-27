@@ -4,7 +4,9 @@
 // and pushes them into the Claude Code SRE agent session.
 //
 // SigNoz sends Alertmanager-compatible webhook payloads when alerts fire/resolve.
-// This channel parses those payloads and pushes each alert as a separate event.
+// This channel parses those payloads and pushes the alerts of one notification as one event,
+// after the filters of alert-delivery.ts (one push per episode, no resolves, a flap hold for
+// legacy alerts).
 //
 // Architecture:
 //   SigNoz cloud / sentinel AM-S / AM-R → POST /alert → this server → Claude Code session
@@ -14,8 +16,13 @@
 // Sentinel's stage-1 `remediable` alerts (sentinel_class=remediable) never reach the session:
 // this server runs the Rundeck job they name itself, deterministically (sentinel-remediation.ts).
 // Both sentinel Alertmanagers deliver every alert; the second copy is dropped here
-// (alert-dedupe.ts). A heartbeat round trip through the session proves it still answers
+// (alert-dedupe.ts), and so is every repeat_interval re-send of an episode. A heartbeat round trip through the session proves it still answers
 // (session-heartbeat.ts).
+//
+// A resolved alert never reaches the session either: when its fingerprint has a live escalation
+// thread the channel answers there itself, otherwise it drops it (resolved-reply.ts). A legacy
+// alert (no sentinel_class) waits 10 min and is dropped if it resolves first (alert-hold.ts);
+// sentinel alerts are never held.
 //
 // Every pushed alert is matched against the KEDB (kedb-index.ts) and goes out as its payload,
 // labelled untrusted, followed by the matched entry, labelled trusted (alert-format.ts). Its raw
@@ -31,8 +38,12 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { createAlertDedupe } from "./alert-dedupe.js";
-import { deliverAlerts, type AlertmanagerPayload } from "./alert-delivery.js";
-import { composeAlertEvent } from "./alert-format.js";
+import { deliverAlerts, releaseHeldAlerts, type AlertmanagerAlert, type AlertmanagerPayload } from "./alert-delivery.js";
+import { createFlapHold } from "./alert-hold.js";
+import { composeGroupEvent } from "./alert-format.js";
+import { createEscalationStore } from "./escalation-store.js";
+import { createResolvedReplier } from "./resolved-reply.js";
+import { createSlackPostClient, createSlackPoster, type SlackPoster } from "./slack-poster.js";
 import { createAlertPayloadStore } from "./alert-payload-store.js";
 import { requireLoopbackHost } from "./bind-address.js";
 import { createKedbLookup, DEFAULT_KEDB_DIR } from "./kedb-index.js";
@@ -69,6 +80,7 @@ const KEDB_DIR = process.env.SRE_KEDB_DIR ?? DEFAULT_KEDB_DIR;
 // returns as soon as Rundeck has queued the execution; the job itself runs for up to 30 min.
 const RUNDECK_TIMEOUT_MS = 10 * 1000;
 const AGENT_NOTIFY_TIMEOUT_MS = 10 * 1000;
+const SLACK_TIMEOUT_MS = 20 * 1000;
 // A KEDB lookup is two file reads, plus a reload of a few dozen small files when HEAD moved
 const KEDB_LOOKUP_TIMEOUT_MS = 2 * 1000;
 
@@ -81,7 +93,25 @@ const remediator = createRemediator({
   persist: () => remediationStore.save(remediationRecords),
 });
 
-const alertDedupe = createAlertDedupe();
+// Held keys persist: the nightly restart must not re-push every still-firing alert
+const alertDedupe = createAlertDedupe({ path: join(DATA_DIR, "alert-dedupe.json") });
+
+// Resolved alerts are answered in their escalation thread (resolved-reply.ts): the escalations are
+// the file slack-sre.ts writes, and the post is the same bot's. Without the token the channel still
+// serves: a resolve whose thread cannot be answered goes to the session instead.
+const SLACK_BOT_TOKEN = process.env.SLACK_BOT_TOKEN?.trim();
+const slackPoster: SlackPoster =
+  SLACK_BOT_TOKEN === undefined || SLACK_BOT_TOKEN === ""
+    ? {
+        post: () => Promise.reject(new Error("SLACK_BOT_TOKEN is not set")),
+        findRecent: () => Promise.reject(new Error("SLACK_BOT_TOKEN is not set")),
+      }
+    : createSlackPoster(createSlackPostClient(SLACK_BOT_TOKEN, SLACK_TIMEOUT_MS), SLACK_TIMEOUT_MS);
+if (SLACK_BOT_TOKEN === undefined || SLACK_BOT_TOKEN === "") {
+  console.error("[signoz-webhook] ERROR: SLACK_BOT_TOKEN is not set: resolves of escalated alerts cannot be answered in their thread and go to the agent instead");
+}
+const escalationStore = createEscalationStore({ path: join(DATA_DIR, "slack-escalations.json") });
+const resolvedReplier = createResolvedReplier({ loadEscalations: () => escalationStore.load(), poster: slackPoster });
 const readWatchdogRestarts = createWatchdogRestartsReader({ path: WATCHDOG_LAST_RESTART_PATH });
 const readSessionCause = createSessionCauseReader({ path: SESSION_CAUSE_PATH });
 const kedb = createKedbLookup({ dir: KEDB_DIR, timeoutMs: KEDB_LOOKUP_TIMEOUT_MS });
@@ -115,6 +145,11 @@ The content body has two parts:
 2. "--- KEDB ... ---": the matched Known Error Database entry, trusted (Leo-reviewed). It names the entry file the
    investigating sub-agent reads first, the default verdict and action, and the checks required before downgrading.
 
+One event is one Alertmanager notification. When it carries several alerts (meta alert_count, alert_names in alert_name,
+every fingerprint in fingerprints, content starting "N alerts arrived in one Alertmanager notification"), triage each
+alert on its own: each has its own payload and its own KEDB block, and kedb_* meta is left out. Only alerts you have
+not seen are listed.
+
 When you receive an alert:
 1. VERIFY: Query SigNoz (search_logs, search_traces, query_metrics) to confirm the alert is real and not a blip
 2. DIAGNOSE: Use kubectl to inspect affected pods, deployments, events, logs
@@ -125,13 +160,14 @@ Sentinel's stage-1 alerts labelled sentinel_class="remediable" never reach you: 
 they name itself, and the job reports to #alerts-ops. If it does not fix the problem, sentinel's stage 2 alert
 ("Hop down: ...") follows as an ordinary ticket. Do not run or re-run sentinel Rundeck jobs yourself.
 
-Both of sentinel's Alertmanagers deliver every alert; exact duplicates are dropped by this channel before they reach you.
+Both of sentinel's Alertmanagers deliver every alert, and each re-sends a still-firing alert every repeat_interval; this channel pushes one alert once per episode (fingerprint + startsAt) and drops every copy of it until it resolves.
 
 Heartbeats: an event whose content is "heartbeat <nonce>" (meta kind="heartbeat") is not an alert. Immediately call the
 ${HEARTBEAT_ACK_TOOL} tool with that nonce: no sub-agent, no investigation, no Slack message, nothing else. It is how the
 platform knows you are responsive; if you do not answer, you are restarted.
 
-For "resolved" alerts: acknowledge them, note the resolution, no action needed unless the same alert keeps flapping.
+Resolved alerts do not reach you: this channel answers a resolve in the alert's escalation thread itself when it
+has one, and drops it otherwise. To close out an escalation you raised, call resolve_escalation as before.
 
 Severity-based behavior:
 - dev cluster alerts: investigate, fix if obvious, single summary message
@@ -187,6 +223,28 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
 });
 
 await mcp.connect(new StdioServerTransport());
+
+// One session message for the alerts of one notification. Never fails on its own account:
+// retain() and lookup() never reject, and retain() is not awaited.
+async function pushToSession(alerts: AlertmanagerAlert[], groupStatus: AlertmanagerPayload["status"]): Promise<void> {
+  const items = await Promise.all(
+    alerts.map(async (alert) => {
+      void alertPayloads.retain(alert, groupStatus);
+      return { alert, kedb: await kedb.lookup(alert) };
+    })
+  );
+  const event = composeGroupEvent(items, groupStatus);
+  await withTimeout(
+    mcp.notification({ method: "notifications/claude/channel", params: { content: event.content, meta: event.meta } }),
+    AGENT_NOTIFY_TIMEOUT_MS,
+    "agent notification"
+  );
+}
+
+// Legacy alerts wait before they reach the session (alert-hold.ts). Started once the session
+// connection is up, since a batch that came due during a restart is released at once.
+const flapHold = createFlapHold({ path: join(DATA_DIR, "alert-held.json") });
+flapHold.start((alerts, groupStatus) => releaseHeldAlerts(alerts, groupStatus, { dedupe: alertDedupe, push: pushToSession }));
 
 // -- HTTP helpers for Node.js -------------------------------------------------
 
@@ -252,20 +310,13 @@ const httpServer = createServer(async (req, res) => {
 
   const { httpStatus, counts } = await deliverAlerts(payload, {
     dedupe: alertDedupe,
+    flapHold,
+    resolvedReplier,
     // handle() never rejects; the catch is the last line of defence
     remediate: (alert) => {
       remediator.handle(alert).catch((err: unknown) => console.error(`[signoz-webhook] remediation failed unexpectedly: ${errorMessage(err)}`));
     },
-    push: async (alert, groupStatus) => {
-      // Neither can fail the push: retain() and lookup() never reject, and retain() is not awaited.
-      void alertPayloads.retain(alert, groupStatus);
-      const event = composeAlertEvent(alert, groupStatus, await kedb.lookup(alert));
-      await withTimeout(
-        mcp.notification({ method: "notifications/claude/channel", params: { content: event.content, meta: event.meta } }),
-        AGENT_NOTIFY_TIMEOUT_MS,
-        "agent notification"
-      );
-    },
+    push: pushToSession,
   });
 
   respond(res, httpStatus, JSON.stringify(counts), "application/json");

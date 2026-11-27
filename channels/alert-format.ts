@@ -101,3 +101,44 @@ export function composeAlertEvent(alert: AlertmanagerAlert, groupStatus: string,
   // produces one, so no label can set or override them.
   return { content, meta: { ...extractMeta(alert, groupStatus), ...kedbMeta(kedb) } };
 }
+
+const SEVERITY_RANK: Record<string, number> = { info: 1, warning: 2, critical: 3 };
+
+/** The highest severity among the alerts; an unknown one ranks below info. */
+function highestSeverity(alerts: AlertmanagerAlert[]): string {
+  let best = "unknown";
+  for (const alert of alerts) {
+    const severity = alert.labels.severity ?? "unknown";
+    if ((SEVERITY_RANK[severity] ?? 0) > (SEVERITY_RANK[best] ?? 0)) best = severity;
+  }
+  return best;
+}
+
+/**
+ * The channel event for the alerts of one Alertmanager notification: one alert is exactly its
+ * own event; several are one message listing each, every one with its own untrusted payload and
+ * its own KEDB block, so the agent triages them one by one. The kedb_* meta belongs to a single
+ * match and is left out of a group's meta: the blocks in the content carry it per alert.
+ */
+export function composeGroupEvent(items: Array<{ alert: AlertmanagerAlert; kedb: KedbMatch }>, groupStatus: string): AlertEvent {
+  if (items.length === 0) throw new RangeError("a group event needs at least one alert");
+  if (items.length === 1) return composeAlertEvent(items[0].alert, groupStatus, items[0].kedb);
+
+  const alerts = items.map(({ alert }) => alert);
+  const parts = items.map(({ alert, kedb }, index) => {
+    const event = composeAlertEvent(alert, groupStatus, kedb);
+    return [`=== alert ${index + 1} of ${items.length} ===`, event.content].join("\n");
+  });
+  const content = [`${items.length} alerts arrived in one Alertmanager notification. Triage each one.`, "", parts.join("\n\n")].join("\n");
+
+  const first = extractMeta(alerts[0], groupStatus);
+  const names = [...new Set(alerts.map((alert) => alert.labels.alertname ?? "unknown"))];
+  const meta: Record<string, string> = {
+    ...first,
+    alert_name: names.join(", "),
+    severity: highestSeverity(alerts),
+    alert_count: String(items.length),
+    fingerprints: alerts.map((alert) => alert.fingerprint ?? "unknown").join(","),
+  };
+  return { content, meta };
+}

@@ -1,23 +1,29 @@
-// Dedupe of alert deliveries across the two Alertmanagers.
+// Dedupe of alert deliveries: across the two Alertmanagers, and across an episode's re-sends.
 //
 // Sentinel's AM-S (VM-A) and AM-R (Railway) both deliver every alert to POST /alert. The two
 // copies carry the same per-alert `fingerprint`, the same `status` and a byte-identical
 // `startsAt` (both relays pass SigNoz's through verbatim); only the payload's `receiver` and
-// `groupKey` differ, and they arrive seconds to minutes apart. Without this, every alert
-// reaches the session twice and costs it a second triage.
+// `groupKey` differ, and they arrive seconds to minutes apart. Each Alertmanager also re-sends a
+// still-firing alert every `repeat_interval`, with the same startsAt. Without this, every copy
+// reaches the session and costs it a triage.
 //
 // - The key is (fingerprint, status, startsAt): a resolve is never swallowed by its firing,
 //   and `receiver` / `groupKey` are never part of it, because they are what differs.
-// - A key is a duplicate for DEDUPE_WINDOW_MS after it was accepted. A re-notification of the
-//   same episode hours later (repeat_interval) is past the window and reaches the session
-//   again, which is the behaviour before this existed.
-// - In memory only: a restart loses at most one window, and the runbook's own
-//   "Duplicate/flapping" rule is the backstop for that.
+// - One push per episode: a key is held for DEDUPE_TTL_MS (7 days), so neither the second
+//   Alertmanager's copy nor any repeat_interval re-send of the same episode reaches the
+//   session again. A new episode of the same alert has a new startsAt, hence a new key. The TTL
+//   is the bound for an episode that never resolves: after 7 days it is pushed once more.
+// - Persisted like the escalation store (escalation-store.ts), because the VM restarts the
+//   agent nightly: an in-memory store forgot every held key at 03:00 and re-pushed every
+//   still-firing alert. The file is written atomically (temp file + rename).
 // - An alert without a fingerprint or startsAt is never deduped, so a malformed sender cannot
 //   suppress real alerts.
 
-/** 10 min: one relay cycle (60 s), plus group_wait (up to 5 min), plus group_interval jitter. */
-export const DEDUPE_WINDOW_MS = 10 * 60 * 1000;
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+/** How long an accepted key is held: an episode's re-sends are dropped for this long. */
+export const DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /** A flood of distinct alerts cannot grow the store past this; the oldest entries go first. */
 export const DEDUPE_MAX_ENTRIES = 10_000;
 
@@ -29,7 +35,7 @@ export interface AlertIdentity {
 }
 
 export type DedupeVerdict =
-  /** First delivery in the window: push it. `key` is what `release` takes if the push fails. */
+  /** First delivery of this key: push it. `key` is what `release` takes if the push fails. */
   | { kind: "first"; key: string }
   /** Already accepted `ageMs` ago: do not push. */
   | { kind: "duplicate"; key: string; ageMs: number }
@@ -46,9 +52,13 @@ export interface AlertDedupe {
 }
 
 export interface AlertDedupeOptions {
-  windowMs?: number;
+  /** Where the held keys live, so they survive a restart. Its directory is created if missing. */
+  path?: string;
+  ttlMs?: number;
   maxEntries?: number;
   now?: () => number;
+  /** Where persistence problems are reported. */
+  log?: (line: string) => void;
 }
 
 function nonEmptyString(value: unknown): value is string {
@@ -63,33 +73,99 @@ export function dedupeKey(alert: AlertIdentity): { key: string } | { reason: str
   return { key: `${alert.fingerprint}|${alert.status}|${alert.startsAt}` };
 }
 
+function isStoredEntry(value: unknown): value is { key: string; acceptedAt: number } {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  return typeof candidate.key === "string" && typeof candidate.acceptedAt === "number" && Number.isFinite(candidate.acceptedAt);
+}
+
 export function createAlertDedupe(options: AlertDedupeOptions = {}): AlertDedupe {
-  const { windowMs = DEDUPE_WINDOW_MS, maxEntries = DEDUPE_MAX_ENTRIES, now = Date.now } = options;
-  if (!Number.isFinite(windowMs) || windowMs <= 0) throw new RangeError(`dedupe window must be a positive number of ms, got ${windowMs}`);
+  const { path, ttlMs = DEDUPE_TTL_MS, maxEntries = DEDUPE_MAX_ENTRIES, now = Date.now, log = (line: string) => console.error(line) } = options;
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new RangeError(`dedupe ttl must be a positive number of ms, got ${ttlMs}`);
   if (!Number.isInteger(maxEntries) || maxEntries <= 0) throw new RangeError(`dedupe capacity must be a positive integer, got ${maxEntries}`);
 
   // key → accepted-at ms. A Map iterates in insertion order and a key is only ever inserted
   // when it is accepted, so the first entries are always the oldest.
   const accepted = new Map<string, number>();
 
-  function prune(at: number): void {
-    for (const [key, acceptedAt] of accepted) {
-      if (at - acceptedAt < windowMs) break;
-      accepted.delete(key);
+  function restore(): void {
+    if (path === undefined) return;
+    let raw: string;
+    try {
+      raw = readFileSync(path, "utf8");
+    } catch (err) {
+      // A missing file is the normal first run
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") log(`[alert-dedupe] could not read ${path}, starting with no held keys: ${errorMessage(err)}`);
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      // Losing the keys costs at most one re-push per firing alert; refusing to start would cost the channel
+      log(`[alert-dedupe] ${path} is not valid JSON, starting with no held keys: ${errorMessage(err)}`);
+      return;
+    }
+    if (!Array.isArray(parsed)) {
+      log(`[alert-dedupe] ${path} is not an array, starting with no held keys`);
+      return;
+    }
+    const at = now();
+    const entries = parsed.filter(isStoredEntry).filter((entry) => at - entry.acceptedAt < ttlMs);
+    if (entries.length !== parsed.length) log(`[alert-dedupe] dropped ${parsed.length - entries.length} expired or malformed key(s) from ${path}`);
+    // Oldest first, so the Map's insertion order is again the age order
+    entries.sort((a, b) => a.acceptedAt - b.acceptedAt);
+    for (const entry of entries.slice(-maxEntries)) accepted.set(entry.key, entry.acceptedAt);
+  }
+
+  function persist(): void {
+    if (path === undefined) return;
+    const tempPath = `${path}.tmp`;
+    try {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(tempPath, JSON.stringify([...accepted].map(([key, acceptedAt]) => ({ key, acceptedAt }))), "utf8");
+      renameSync(tempPath, path);
+    } catch (err) {
+      // The in-memory keys still hold until the next restart; what is lost is only the restart-proofing
+      log(`[alert-dedupe] ERROR: failed to persist held keys to ${path}: ${errorMessage(err)}`);
+      try {
+        unlinkSync(tempPath);
+      } catch {
+        // Nothing to clean up, or the directory is unwritable: the error above is the one to report
+      }
     }
   }
+
+  /** Drops the expired keys; true when it dropped any. */
+  function prune(at: number): boolean {
+    let pruned = false;
+    for (const [key, acceptedAt] of accepted) {
+      if (at - acceptedAt < ttlMs) break;
+      accepted.delete(key);
+      pruned = true;
+    }
+    return pruned;
+  }
+
+  restore();
 
   return {
     claim(alert) {
       const at = now();
-      prune(at);
+      const pruned = prune(at);
 
       const identity = dedupeKey(alert);
-      if ("reason" in identity) return { kind: "unkeyed", reason: identity.reason };
+      if ("reason" in identity) {
+        if (pruned) persist();
+        return { kind: "unkeyed", reason: identity.reason };
+      }
       const { key } = identity;
 
       const acceptedAt = accepted.get(key);
-      if (acceptedAt !== undefined) return { kind: "duplicate", key, ageMs: at - acceptedAt };
+      if (acceptedAt !== undefined) {
+        if (pruned) persist();
+        return { kind: "duplicate", key, ageMs: at - acceptedAt };
+      }
 
       while (accepted.size >= maxEntries) {
         const oldest = accepted.keys().next();
@@ -97,15 +173,20 @@ export function createAlertDedupe(options: AlertDedupeOptions = {}): AlertDedupe
         accepted.delete(oldest.value);
       }
       accepted.set(key, at);
+      persist();
       return { kind: "first", key };
     },
 
     release(key) {
-      accepted.delete(key);
+      if (accepted.delete(key)) persist();
     },
 
     size() {
       return accepted.size;
     },
   };
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }

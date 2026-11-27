@@ -390,6 +390,16 @@ channel handles them in code and never hands them to Claude:
 - Each call to Rundeck times out after 10 s. The execution id is logged to pm2's error log
   (`[sentinel-remediation] started actions/... execution <id>`) and kept in the record.
 
+Since 0.11.0 the signoz-webhook channel filters what reaches the session (alert-delivery.ts
+lists the order): one push per episode, no resolves, a 10-minute hold on legacy alerts, one
+push per notification. It keeps two files in `data/`, both written atomically and both safe to
+delete (a deleted `alert-dedupe.json` costs one re-push per still-firing alert; a deleted
+`alert-held.json` loses the legacy alerts waiting at that moment): `alert-dedupe.json` (the
+held dedupe keys, 7 days) and `alert-held.json` (the legacy alerts in their 10-minute hold,
+re-armed or released at startup). It answers a resolve in its escalation thread with
+`SLACK_BOT_TOKEN`, reading `data/slack-escalations.json`; without the token it logs an error
+and sends such a resolve to the session instead.
+
 What ops must provide:
 
 | Item | Value |
@@ -716,8 +726,8 @@ pm2 restart sre-agent
 journalctl -u sre-agent-session-watchdog --since -1h
 sudo cat /var/lib/sre-agent-watchdog/last_restart
 
-# Which alerts were pushed and which duplicates were dropped (one line each)
-grep -E '\[signoz-webhook\] (pushed alert|dropped duplicate alert)' /var/log/sre-agent/error.log | tail -20
+# Which alerts were pushed, dropped as duplicates, held, dropped as flapping, and which resolves were answered (one line each)
+grep -E '\[signoz-webhook\] (pushed alert|dropped duplicate alert|holding|releasing|dropped flapping alert|dropped resolved alert|answered resolved alert)' /var/log/sre-agent/error.log | tail -20
 
 # Update CLAUDE.md from local
 cd /path/to/sre-agent && git push
