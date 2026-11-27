@@ -14,7 +14,9 @@ import { createAlertDedupe, DEDUPE_TTL_MS } from "./alert-dedupe.js";
 import type { LiveThread, ResolvedReplier } from "./resolved-reply.js";
 import { createFlapHold, FLAP_HOLD_MS } from "./alert-hold.js";
 import { deliverAlerts, releaseHeldAlerts, type AlertmanagerAlert, type AlertmanagerPayload } from "./alert-delivery.js";
-import type { AlertTicketer, TicketOutcome } from "./alert-ticket.js";
+import { createAlertTicketer, type AlertTicketer, type TicketKinds, type TicketOutcome } from "./alert-ticket.js";
+import type { AlertTicketRecord } from "./alert-ticket-store.js";
+import type { JiraClient } from "./jira-client.js";
 
 const NO_TICKETS: AlertTicketer = { ticketFor: async () => undefined };
 
@@ -62,6 +64,8 @@ function harness(
     deferStart?: boolean;
     /** What the ticketer answers; none by default. */
     ticket?: TicketOutcome;
+    /** A real ticketer instead of a canned answer. */
+    ticketer?: AlertTicketer;
   } = {}
 ) {
   let clock = Date.parse("2026-10-28T09:00:00Z");
@@ -72,7 +76,7 @@ function harness(
   /** One entry per push to the session: the alerts that message listed. */
   const pushes: AlertmanagerAlert[][] = [];
   const remediated: AlertmanagerAlert[] = [];
-  const ticketAsks: Array<{ groupKey: string | undefined; alerts: AlertmanagerAlert[] }> = [];
+  const ticketAsks: Array<{ groupLabels: Record<string, string> | undefined; alerts: AlertmanagerAlert[] }> = [];
   const fixes: Array<{ alert: AlertmanagerAlert; ticket: TicketOutcome | undefined }> = [];
   const pushedTickets: Array<TicketOutcome | undefined> = [];
   const logs: string[] = [];
@@ -118,11 +122,13 @@ function harness(
       remediated.push(a);
     },
     ticketer:
-      options.ticket === undefined
+      options.ticketer !== undefined
+        ? options.ticketer
+        : options.ticket === undefined
         ? NO_TICKETS
         : {
-            ticketFor: async (groupKey: string | undefined, alerts: AlertmanagerAlert[]) => {
-              ticketAsks.push({ groupKey, alerts });
+            ticketFor: async (group: { groupLabels: Record<string, string> | undefined }, alerts: AlertmanagerAlert[]) => {
+              ticketAsks.push({ groupLabels: group.groupLabels, alerts });
               return options.ticket;
             },
           },
@@ -686,13 +692,13 @@ const ALONGSIDE_LABELS = {
   sentinel_target: "platform-dev/infrastructure/skupper-controller",
 };
 
-test("the ticketer is asked once per notification, with the group key and the firing alerts, before the push", async () => {
+test("the ticketer is asked once per notification, with the group labels and the firing alerts, before the push", async () => {
   const h = harness({ ticket: FILED });
 
-  await h.deliver({ ...payload([alert(HOP_DOWN)], "am-s"), groupKey: '{}/{sentinel_class="hop"}:{hop="skupper_link"}' });
+  await h.deliver({ ...payload([alert(HOP_DOWN)], "am-s"), groupLabels: { hop: "skupper_link" } });
 
   assert.equal(h.ticketAsks.length, 1);
-  assert.equal(h.ticketAsks[0].groupKey, '{}/{sentinel_class="hop"}:{hop="skupper_link"}');
+  assert.deepEqual(h.ticketAsks[0].groupLabels, { hop: "skupper_link" });
   assert.equal(h.ticketAsks[0].alerts.length, 1);
   assert.deepEqual(h.pushedTickets, [FILED]);
 });
@@ -754,4 +760,64 @@ test("an ordinary alert is not handed to the fixer", async () => {
   await h.deliver(payload([alert(HOP_DOWN)], "am-s"));
 
   assert.equal(h.fixes.length, 0);
+});
+
+
+// -- One issue per group, whichever Alertmanager delivers --------------------------------------
+
+const HOP_KINDS: TicketKinds = new Set([JSON.stringify(["hop", "ticket"])]);
+
+interface CountingJira extends JiraClient {
+  created: string[][];
+  labelled: Map<string, string>;
+}
+
+/** A Jira that finds an issue by its labels, as the real one does. */
+function countingJira(): CountingJira {
+  const labelled = new Map<string, string>();
+  const created: string[][] = [];
+  return {
+    created,
+    labelled,
+    async search(jql) {
+      const label = /labels = "([^"]+)"/.exec(jql)?.[1] ?? "";
+      const key = labelled.get(label);
+      return key === undefined ? [] : [{ key, summary: "s" }];
+    },
+    async createIssue(issue) {
+      const key = `SDS-${100 + created.length}`;
+      created.push(issue.labels);
+      for (const label of issue.labels) labelled.set(label, key);
+      return key;
+    },
+    async addComment() {},
+    browseUrl: (key) => `https://example.atlassian.net/browse/${key}`,
+  };
+}
+
+const GROUP_LABELS = { hop: "skupper_link", data_plane_id: "27", cluster_slug: "alien-hosted-1771536058706", environment: "dev" };
+
+function groupPayload(alerts: AlertmanagerAlert[], from: "am-s" | "am-r"): AlertmanagerPayload {
+  return {
+    ...payload(alerts, from),
+    // As the two Alertmanagers write them: the same group, a different key and receiver
+    groupKey: from === "am-s" ? '{}/{sentinel_route="am-s"}:{hop="skupper_link"}' : '{}:{hop="skupper_link"}',
+    groupLabels: GROUP_LABELS,
+  };
+}
+
+test("two alerts of one group delivered first by different Alertmanagers share one issue", async () => {
+  const jira = countingJira();
+  const records = new Map<string, AlertTicketRecord>();
+  const ticketer = createAlertTicketer({ jira, records, persist: () => {}, loadKinds: async () => HOP_KINDS, budgetMs: 1000, log: () => {} });
+  const h = harness({ ticketer });
+  const first = alert({ ...HOP_DOWN, fingerprint: "aaaaaaaaaaaaaaaa" });
+  const second = alert({ ...HOP_DOWN, fingerprint: "bbbbbbbbbbbbbbbb" });
+
+  await h.deliver(groupPayload([first], "am-s"));
+  h.advance(60_000);
+  await h.deliver(groupPayload([second], "am-r"));
+
+  assert.equal(jira.created.length, 1, "the group's issue is found by its label, not filed again");
+  assert.deepEqual(h.pushedTickets.map((t) => (t?.status === "filed" ? t.issueKey : undefined)), ["SDS-100", "SDS-100"]);
 });

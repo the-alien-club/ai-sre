@@ -16,13 +16,13 @@ function scratchPath(): string {
   return join(mkdtempSync(join(tmpdir(), "sre-alert-tickets-")), "alert-tickets.json");
 }
 
-const RECORD: AlertTicketRecord = { groupKey: '{}:{hop="skupper_link"}', label: "ALERT{0123456789abcdef}", issueKey: "SDS-1234", recordedAt: NOW };
+const RECORD: AlertTicketRecord = { identity: '{}:{hop="skupper_link"}', label: "ALERT{0123456789abcdef}", issueKey: "SDS-1234", recordedAt: NOW };
 
 test("a record survives a save/load round-trip", () => {
   const path = scratchPath();
   const store = createAlertTicketStore({ path, now: () => NOW });
 
-  store.save(new Map([[RECORD.groupKey, RECORD]]));
+  store.save(new Map([[RECORD.identity, RECORD]]));
 
   assert.deepEqual([...createAlertTicketStore({ path, now: () => NOW }).load().values()], [RECORD]);
 });
@@ -40,18 +40,18 @@ test("a missing, corrupt or wrong-shaped file loads as empty rather than throwin
 
 test("malformed and stale entries are dropped, valid siblings survive", () => {
   const path = scratchPath();
-  writeFileSync(path, JSON.stringify([RECORD, { groupKey: "x" }, "junk", { ...RECORD, groupKey: "old", recordedAt: NOW - 31 * DAY }]));
+  writeFileSync(path, JSON.stringify([RECORD, { identity: "x" }, "junk", { ...RECORD, identity: "old", recordedAt: NOW - 31 * DAY }]));
 
   const loaded = createAlertTicketStore({ path, now: () => NOW }).load();
 
-  assert.deepEqual([...loaded.keys()], [RECORD.groupKey]);
+  assert.deepEqual([...loaded.keys()], [RECORD.identity]);
 });
 
 test("a save leaves no temp file, creates the directory, and reports an unwritable path", () => {
   const path = join(mkdtempSync(join(tmpdir(), "sre-alert-tickets-")), "nested", "alert-tickets.json");
   const store = createAlertTicketStore({ path });
 
-  store.save(new Map([[RECORD.groupKey, RECORD]]));
+  store.save(new Map([[RECORD.identity, RECORD]]));
   assert.equal(existsSync(`${path}.tmp`), false);
   assert.equal(JSON.parse(readFileSync(path, "utf8")).length, 1);
 

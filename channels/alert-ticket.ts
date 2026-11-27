@@ -12,10 +12,12 @@
 // is reported on the alert instead of silently filing nothing. Legacy alerts (no sentinel_class)
 // are out of scope: they are held and pushed on their own path.
 //
-// Find or create: the issue carries the label ALERT{<hash of the group key>}; an open issue with
-// it is reused, else one is created. Both Alertmanagers deliver each alert and alert-delivery.ts
-// drops the second copy before this runs, so a group files once; the label lookup also makes a
-// retry after a timeout (which may have created the issue) find it instead of filing another.
+// Find or create: the issue carries the label ALERT{<hash of the group identity>}. The identity is
+// the group's labels and its route's class and severity, NOT Alertmanager's group key: AM-S and AM-R
+// write different keys for one group (the route path differs) and either may deliver a given alert
+// first, so only what the two share can name the group. An open issue with the label is reused, else
+// one is created; the label lookup also makes a retry after a timeout (which may have created the
+// issue) find it instead of filing another.
 //
 // A failure never stops the alert: it is logged with its cause, returned as a `failed` outcome,
 // and the session is told in the alert text.
@@ -82,9 +84,20 @@ export async function readTicketKinds(sentinelDir: string, timeoutMs: number): P
 
 // -- Group identity and issue content ------------------------------------------
 
-/** The label that finds a group's issue. A hash: group keys hold braces, quotes and spaces. */
-export function groupLabel(groupKey: string): string {
-  return `ALERT{${createHash("sha256").update(groupKey).digest("hex").slice(0, 16)}}`;
+/**
+ * What names a group for both Alertmanagers: its grouping labels, sorted, and the class and severity
+ * of its route. Alertmanager's group key is not used: it differs between AM-S and AM-R.
+ * @throws Error when the payload carries no grouping labels, which would merge unrelated groups.
+ */
+export function groupIdentity(groupLabels: Record<string, string> | undefined, alert: AlertmanagerAlert): string {
+  const entries = Object.entries(groupLabels ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  if (entries.length === 0) throw new Error("the Alertmanager payload has no groupLabels, so the group cannot be identified");
+  return JSON.stringify({ class: alert.labels.sentinel_class ?? "", severity: alert.labels.severity ?? "", labels: entries });
+}
+
+/** The label that finds a group's issue. A hash: an identity holds braces, quotes and spaces. */
+export function groupLabel(identity: string): string {
+  return `ALERT{${createHash("sha256").update(identity).digest("hex").slice(0, 16)}}`;
 }
 
 /** A Jira label value: no whitespace, bounded. Alert label values are the sender's. */
@@ -116,7 +129,7 @@ function summaryFor(alert: AlertmanagerAlert): string {
 
 export interface AlertTicketerDeps {
   jira: JiraClient;
-  /** groupKey → record; the caller loads it from the store. */
+  /** group identity → record; the caller loads it from the store. */
   records: Map<string, AlertTicketRecord>;
   /** Writes `records` to disk. @throws when it cannot. */
   persist: () => void;
@@ -132,7 +145,7 @@ export interface AlertTicketer {
    * The issue for the group the firing `alerts` belong to, filed if it does not exist yet; undefined
    * when none of them is of a ticket kind. Never throws: a failure is the `failed` outcome.
    */
-  ticketFor(groupKey: string | undefined, alerts: AlertmanagerAlert[]): Promise<TicketOutcome | undefined>;
+  ticketFor(group: { groupLabels: Record<string, string> | undefined }, alerts: AlertmanagerAlert[]): Promise<TicketOutcome | undefined>;
 }
 
 function errorMessage(err: unknown): string {
@@ -144,7 +157,7 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
   // One find-or-create per group at a time: a second payload of the group waits for the first
   const inflight = new Map<string, Promise<TicketOutcome>>();
 
-  async function findOrCreate(groupKey: string, label: string, alert: AlertmanagerAlert): Promise<{ issueKey: string; created: boolean }> {
+  async function findOrCreate(identity: string, label: string, alert: AlertmanagerAlert): Promise<{ issueKey: string; created: boolean }> {
     const [open] = await jira.search(`project = ${ALERT_JIRA_PROJECT} AND labels = "${label}" AND statusCategory != Done ORDER BY created ASC`, 1);
     if (open) return { issueKey: open.key, created: false };
 
@@ -164,7 +177,7 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
             `Alert: ${alert.labels.alertname ?? "unknown"}`,
             `Class / severity: ${alert.labels.sentinel_class ?? "none"} / ${alert.labels.severity ?? "unknown"}`,
             `Firing since: ${alert.startsAt}`,
-            `Group key: ${groupKey}`,
+            `Group: ${identity}`,
             ...(alert.annotations.summary ? [`Summary: ${alert.annotations.summary}`] : []),
             ...(alert.generatorURL ? [`Source: ${alert.generatorURL}`] : []),
           ],
@@ -174,13 +187,13 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
     return { issueKey, created: true };
   }
 
-  async function file(groupKey: string, alert: AlertmanagerAlert): Promise<TicketOutcome> {
-    const label = groupLabel(groupKey);
-    const stored = records.get(groupKey);
+  async function file(identity: string, alert: AlertmanagerAlert): Promise<TicketOutcome> {
+    const label = groupLabel(identity);
+    const stored = records.get(identity);
 
     let found: { issueKey: string; created: boolean };
     try {
-      found = await withTimeout(findOrCreate(groupKey, label, alert), budgetMs, `SDS issue for ${label}`);
+      found = await withTimeout(findOrCreate(identity, label, alert), budgetMs, `SDS issue for ${label}`);
     } catch (err) {
       const cause = errorMessage(err);
       if (stored === undefined) {
@@ -194,7 +207,7 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
     }
 
     let warning: string | undefined;
-    records.set(groupKey, { groupKey, label, issueKey: found.issueKey, recordedAt: now() });
+    records.set(identity, { identity, label, issueKey: found.issueKey, recordedAt: now() });
     try {
       persist();
     } catch (err) {
@@ -207,7 +220,7 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
   }
 
   return {
-    async ticketFor(groupKey, alerts) {
+    async ticketFor(group, alerts) {
       const candidates = alerts.filter((alert) => alert.status === "firing" && alert.labels.sentinel_class);
       if (candidates.length === 0) return undefined;
 
@@ -223,16 +236,19 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
       const ticketable = candidates.find((alert) => kinds.has(kindKey(alert.labels.sentinel_class, alert.labels.severity ?? "")));
       if (ticketable === undefined) return undefined;
 
-      if (groupKey === undefined || groupKey === "") {
-        const reason = "the Alertmanager payload has no groupKey, so the group cannot be identified";
+      let identity: string;
+      try {
+        identity = groupIdentity(group.groupLabels, ticketable);
+      } catch (err) {
+        const reason = errorMessage(err);
         log(`[alert-ticket] ERROR: no SDS issue filed: ${reason}`);
         return { status: "failed", reason };
       }
 
-      const running = inflight.get(groupKey);
+      const running = inflight.get(identity);
       if (running !== undefined) return running;
-      const work = file(groupKey, ticketable).finally(() => inflight.delete(groupKey));
-      inflight.set(groupKey, work);
+      const work = file(identity, ticketable).finally(() => inflight.delete(identity));
+      inflight.set(identity, work);
       return work;
     },
   };

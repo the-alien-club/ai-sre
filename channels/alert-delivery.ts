@@ -247,7 +247,7 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
   // The issue is filed before the push, so the session is told its key (or that filing failed), and
   // before the fix, which runs only with a key. A copy of the group dropped above never gets here.
   const firing = toPush.filter(({ status }) => status === "firing").map(({ alert }) => alert);
-  const ticket = firing.length > 0 ? await ticketer.ticketFor(payload.groupKey, firing) : undefined;
+  const ticket = firing.length > 0 ? await ticketer.ticketFor({ groupLabels: payload.groupLabels }, firing) : undefined;
   if (ticket?.status === "failed") log(`[signoz-webhook] ERROR: no SDS issue for this notification, the agent is told: ${ticket.reason}`);
   for (const alert of firing) {
     if (isFixAlongside(alert)) fixAlongside(alert, ticket);

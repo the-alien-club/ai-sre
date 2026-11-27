@@ -1,6 +1,6 @@
 // Which SDS issue this agent filed for which Alertmanager group.
 //
-// One issue per group (alert-ticket.ts), keyed by the group's key. The Jira label is the source of
+// One issue per group (alert-ticket.ts), keyed by the group's identity. The Jira label is the source of
 // truth for "does an issue exist"; this record is what the channel falls back on when Jira cannot
 // be asked, and what survives the nightly pm2 restart.
 //
@@ -11,7 +11,7 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "
 import { dirname } from "node:path";
 
 export interface AlertTicketRecord {
-  groupKey: string; // Alertmanager's group key, as the webhook payload carries it
+  identity: string; // the group's identity (alert-ticket.ts groupIdentity), the same from either Alertmanager
   label: string; // the ALERT{<hash>} Jira label that finds the issue
   issueKey: string; // SDS-<n>
   recordedAt: number;
@@ -37,8 +37,8 @@ function isRecord(value: unknown): value is AlertTicketRecord {
   if (typeof value !== "object" || value === null) return false;
   const candidate = value as Record<string, unknown>;
   return (
-    typeof candidate.groupKey === "string" &&
-    candidate.groupKey !== "" &&
+    typeof candidate.identity === "string" &&
+    candidate.identity !== "" &&
     typeof candidate.label === "string" &&
     typeof candidate.issueKey === "string" &&
     typeof candidate.recordedAt === "number"
@@ -87,7 +87,7 @@ export function createAlertTicketStore(options: AlertTicketStoreOptions): AlertT
           dropped++;
           continue;
         }
-        restored.set(entry.groupKey, { groupKey: entry.groupKey, label: entry.label, issueKey: entry.issueKey, recordedAt: entry.recordedAt });
+        restored.set(entry.identity, { identity: entry.identity, label: entry.label, issueKey: entry.issueKey, recordedAt: entry.recordedAt });
       }
       if (dropped > 0) console.error(`[alert-ticket-store] dropped ${dropped} stale or malformed record(s) from ${path}`);
 

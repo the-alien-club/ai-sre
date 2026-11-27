@@ -12,11 +12,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AlertmanagerAlert } from "./alert-delivery.js";
 import { createAlertTicketStore, type AlertTicketRecord } from "./alert-ticket-store.js";
-import { createAlertTicketer, groupLabel, readTicketKinds, scopeLabels, type TicketKinds, type TicketOutcome } from "./alert-ticket.js";
+import { createAlertTicketer, groupIdentity, groupLabel, readTicketKinds, scopeLabels, type TicketKinds, type TicketOutcome } from "./alert-ticket.js";
 import { JiraError, type JiraClient, type JiraIssueRef, type NewJiraIssue } from "./jira-client.js";
 
-const GROUP_KEY = '{}/{sentinel_class="hop",severity="ticket"}:{hop="skupper_link"}';
 const KINDS: TicketKinds = new Set([JSON.stringify(["hop", "ticket"]), JSON.stringify(["hop", "page"]), JSON.stringify(["journey", "page"])]);
+
+const GROUP = { groupLabels: { hop: "skupper_link", cluster_slug: "alien-hosted-1771536058706", environment: "dev" } };
 
 function alert(labels: Record<string, string> = {}, overrides: Partial<AlertmanagerAlert> = {}): AlertmanagerAlert {
   return {
@@ -37,6 +38,8 @@ function alert(labels: Record<string, string> = {}, overrides: Partial<Alertmana
     ...overrides,
   };
 }
+
+const IDENTITY = groupIdentity(GROUP.groupLabels, alert());
 
 interface FakeJira extends JiraClient {
   searches: string[];
@@ -89,28 +92,28 @@ test("a ticket-kind group with no open issue gets one, labelled by group hash an
   const jira = fakeJira();
   const { ticketer: t, records } = ticketer(jira);
 
-  const outcome = filed(await t.ticketFor(GROUP_KEY, [alert()]));
+  const outcome = filed(await t.ticketFor(GROUP, [alert()]));
 
   assert.deepEqual([outcome.issueKey, outcome.created, outcome.url], ["SDS-1234", true, "https://example.atlassian.net/browse/SDS-1234"]);
   assert.equal(jira.created.length, 1);
   const [issue] = jira.created;
   assert.equal(issue.project, "SDS");
-  assert.deepEqual(issue.labels, [groupLabel(GROUP_KEY), "t:alien-hosted-1771536058706", "h:skupper_link", "env:dev"]);
+  assert.deepEqual(issue.labels, [groupLabel(IDENTITY), "t:alien-hosted-1771536058706", "h:skupper_link", "env:dev"]);
   assert.match(issue.summary, /^Hop down: skupper_link \(alien-hosted-1771536058706, skupper_link\) \[dev\]$/);
   assert.equal(jira.searches.length, 1);
-  assert.match(jira.searches[0], new RegExp(`labels = "${groupLabel(GROUP_KEY).replace(/[{}]/g, "\\$&")}" AND statusCategory != Done`));
-  assert.equal(records.get(GROUP_KEY)?.issueKey, "SDS-1234");
+  assert.match(jira.searches[0], new RegExp(`labels = "${groupLabel(IDENTITY).replace(/[{}]/g, "\\$&")}" AND statusCategory != Done`));
+  assert.equal(records.get(IDENTITY)?.issueKey, "SDS-1234");
 });
 
 test("an open issue with the group's label is reused, not duplicated", async () => {
   const jira = fakeJira({ open: [{ key: "SDS-1000", summary: "made by AM-R" }] });
   const { ticketer: t, records } = ticketer(jira);
 
-  const outcome = filed(await t.ticketFor(GROUP_KEY, [alert()]));
+  const outcome = filed(await t.ticketFor(GROUP, [alert()]));
 
   assert.deepEqual([outcome.issueKey, outcome.created], ["SDS-1000", false]);
   assert.equal(jira.created.length, 0);
-  assert.equal(records.get(GROUP_KEY)?.issueKey, "SDS-1000");
+  assert.equal(records.get(IDENTITY)?.issueKey, "SDS-1000");
 });
 
 test("journey alerts carry j:, and a prod alert without an environment carries no env: label", () => {
@@ -125,8 +128,8 @@ test("two notifications of one group make one issue, even when concurrent", asyn
   const jira = fakeJira({ create: () => new Promise((resolve) => (release = resolve)) });
   const { ticketer: t } = ticketer(jira);
 
-  const first = t.ticketFor(GROUP_KEY, [alert()]);
-  const second = t.ticketFor(GROUP_KEY, [alert({}, { fingerprint: "other" })]);
+  const first = t.ticketFor(GROUP, [alert()]);
+  const second = t.ticketFor(GROUP, [alert({}, { fingerprint: "other" })]);
   await new Promise((resolve) => setImmediate(resolve));
   release("SDS-1234");
   const [a, b] = await Promise.all([first, second]);
@@ -140,26 +143,35 @@ test("different groups get different issues", async () => {
   const jira = fakeJira({ create: async () => `SDS-${n++}` });
   const { ticketer: t } = ticketer(jira);
 
-  const a = filed(await t.ticketFor(GROUP_KEY, [alert()]));
-  const b = filed(await t.ticketFor(`${GROUP_KEY}-other`, [alert()]));
+  const a = filed(await t.ticketFor(GROUP, [alert()]));
+  const other = { groupLabels: { ...GROUP.groupLabels, hop: "data_api" } };
+  const b = filed(await t.ticketFor(other, [alert()]));
 
   assert.notEqual(a.issueKey, b.issueKey);
-  assert.notEqual(groupLabel(GROUP_KEY), groupLabel(`${GROUP_KEY}-other`));
+  assert.notEqual(groupLabel(IDENTITY), groupLabel(groupIdentity(other.groupLabels, alert())));
+});
+
+test("the identity is the same whatever order the labels arrive in, and differs by route class and severity", () => {
+  const a = groupIdentity({ hop: "x", environment: "dev" }, alert());
+  assert.equal(a, groupIdentity({ environment: "dev", hop: "x" }, alert()));
+  assert.notEqual(a, groupIdentity({ hop: "x", environment: "dev" }, alert({ severity: "page" })));
+  assert.notEqual(a, groupIdentity({ hop: "x", environment: "prod" }, alert()));
+  assert.throws(() => groupIdentity({}, alert()), /no groupLabels/);
 });
 
 test("the group label is a stable ALERT{hash} that holds no characters of the group key", () => {
-  assert.match(groupLabel(GROUP_KEY), /^ALERT\{[0-9a-f]{16}\}$/);
-  assert.equal(groupLabel(GROUP_KEY), groupLabel(GROUP_KEY));
+  assert.match(groupLabel(IDENTITY), /^ALERT\{[0-9a-f]{16}\}$/);
+  assert.equal(groupLabel(IDENTITY), groupLabel(IDENTITY));
 });
 
 test("alerts that are not of a ticket kind, resolved, or legacy get no issue and cost no Jira call", async () => {
   const jira = fakeJira();
   const { ticketer: t } = ticketer(jira);
 
-  assert.equal(await t.ticketFor(GROUP_KEY, [alert({ severity: "warning" })]), undefined, "hop/warning is not a ticket kind");
-  assert.equal(await t.ticketFor(GROUP_KEY, [alert({}, { status: "resolved" })]), undefined);
-  assert.equal(await t.ticketFor(GROUP_KEY, [alert({ sentinel_class: "" })]), undefined, "legacy: out of scope");
-  assert.equal(await t.ticketFor(GROUP_KEY, []), undefined);
+  assert.equal(await t.ticketFor(GROUP, [alert({ severity: "warning" })]), undefined, "hop/warning is not a ticket kind");
+  assert.equal(await t.ticketFor(GROUP, [alert({}, { status: "resolved" })]), undefined);
+  assert.equal(await t.ticketFor(GROUP, [alert({ sentinel_class: "" })]), undefined, "legacy: out of scope");
+  assert.equal(await t.ticketFor(GROUP, []), undefined);
   assert.equal(jira.searches.length + jira.created.length, 0);
 });
 
@@ -168,12 +180,12 @@ test("the record survives a restart: Jira down afterwards, the recorded issue is
   const clock = () => Date.UTC(2026, 10, 27, 10, 0);
   const store = createAlertTicketStore({ path, now: clock });
   const before = store.load();
-  await ticketer(fakeJira(), { records: before, persist: () => store.save(before) }).ticketer.ticketFor(GROUP_KEY, [alert()]);
+  await ticketer(fakeJira(), { records: before, persist: () => store.save(before) }).ticketer.ticketFor(GROUP, [alert()]);
 
   const down = fakeJira({ search: () => Promise.reject(new JiraError("search", 503, "Service Unavailable")) });
   const after = createAlertTicketStore({ path, now: clock }).load();
   const { ticketer: restarted, logs } = ticketer(down, { records: after });
-  const outcome = filed(await restarted.ticketFor(GROUP_KEY, [alert()]));
+  const outcome = filed(await restarted.ticketFor(GROUP, [alert()]));
 
   assert.equal(outcome.issueKey, "SDS-1234");
   assert.equal(outcome.created, false);
@@ -186,7 +198,7 @@ test("Jira down and nothing recorded: a failed outcome with the cause, logged as
   const jira = fakeJira({ search: () => Promise.reject(new JiraError("search", 401, "Unauthorized")) });
   const { ticketer: t, logs, records } = ticketer(jira);
 
-  const outcome = await t.ticketFor(GROUP_KEY, [alert()]);
+  const outcome = await t.ticketFor(GROUP, [alert()]);
 
   assert.deepEqual(outcome, { status: "failed", reason: "Jira search failed with HTTP 401: Unauthorized" });
   assert.match(logs.join("\n"), /ERROR: could not file an SDS issue for group ALERT.*HTTP 401/);
@@ -197,7 +209,7 @@ test("a create that fails is a failed outcome, and nothing is recorded", async (
   const jira = fakeJira({ create: () => Promise.reject(new JiraError("create issue", 400, "label invalid")) });
   const { ticketer: t, records } = ticketer(jira);
 
-  const outcome = await t.ticketFor(GROUP_KEY, [alert()]);
+  const outcome = await t.ticketFor(GROUP, [alert()]);
 
   assert.equal(outcome?.status, "failed");
   assert.equal(records.size, 0);
@@ -208,7 +220,7 @@ test("a hung Jira ends at the budget with a failed outcome naming the timeout", 
   const { ticketer: t } = ticketer(jira, { budgetMs: 20 });
 
   const started = Date.now();
-  const outcome = await t.ticketFor(GROUP_KEY, [alert()]);
+  const outcome = await t.ticketFor(GROUP, [alert()]);
 
   assert.ok(Date.now() - started < 1000);
   assert.equal(outcome?.status, "failed");
@@ -222,20 +234,20 @@ test("an issue that could not be recorded on disk is still returned, with a warn
     },
   });
 
-  const outcome = filed(await t.ticketFor(GROUP_KEY, [alert()]));
+  const outcome = filed(await t.ticketFor(GROUP, [alert()]));
 
   assert.match(outcome.warning ?? "", /could not be recorded on disk \(disk full\)/);
   assert.match(logs.join("\n"), /WARNING/);
 });
 
-test("a payload with no group key cannot be filed, and says so", async () => {
+test("a payload with no grouping labels cannot be filed, and says so", async () => {
   const jira = fakeJira();
   const { ticketer: t, logs } = ticketer(jira);
 
-  for (const key of [undefined, ""]) {
-    const outcome = await t.ticketFor(key, [alert()]);
+  for (const groupLabels of [undefined, {}]) {
+    const outcome = await t.ticketFor({ groupLabels }, [alert()]);
     assert.equal(outcome?.status, "failed");
-    assert.match(outcome?.status === "failed" ? outcome.reason : "", /no groupKey/);
+    assert.match(outcome?.status === "failed" ? outcome.reason : "", /no groupLabels/);
   }
   assert.equal(jira.searches.length, 0);
   assert.match(logs.join("\n"), /ERROR: no SDS issue filed/);
@@ -245,7 +257,7 @@ test("unreadable ticket kinds fail the filing loudly instead of silently filing 
   const jira = fakeJira();
   const { ticketer: t, logs } = ticketer(jira, { kinds: () => Promise.reject(new Error("ENOENT: no such file")) });
 
-  const outcome = await t.ticketFor(GROUP_KEY, [alert()]);
+  const outcome = await t.ticketFor(GROUP, [alert()]);
 
   assert.equal(outcome?.status, "failed");
   assert.match(outcome?.status === "failed" ? outcome.reason : "", /cannot tell whether the alert is a ticket kind: ENOENT/);
