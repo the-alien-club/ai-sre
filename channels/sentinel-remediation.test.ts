@@ -835,3 +835,17 @@ test("a job whose timeout is 0 (none) is followed to the agent's own ceiling", a
   const waited = sleeps.reduce((sum, ms) => sum + ms, 0);
   assert.ok(waited > 50 * MINUTE && waited <= 60 * MINUTE, `waited ${waited} ms`);
 });
+
+test("a new episode does not drop the comment an earlier one still owes its issue", async () => {
+  const records = new Map<string, RemediationRecord>();
+  const down = harness(skupperRundeck(), { records, commentFailures: { count: 3, error: new JiraError("add comment", 503, "down") } });
+  await down.remediator.handleAlongside(alongside(), FILED);
+  await down.remediator.idle();
+  assert.equal(records.get("fedcba9876543210")?.reported, undefined, "the first episode's comment is owed");
+
+  const next = await down.remediator.handleAlongside(alongside({ startsAt: "2026-11-02T14:05:00Z" }), { ...FILED, issueKey: "SDS-2000" });
+  await down.remediator.idle();
+
+  assert.equal(next.status, "started");
+  assert.deepEqual(down.comments.map((c) => c.issueKey).sort(), ["SDS-1234", "SDS-2000"]);
+});

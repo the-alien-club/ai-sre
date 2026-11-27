@@ -243,6 +243,8 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
   const maxWatchMs = alongside.maxWatchMs ?? DEFAULT_MAX_WATCH_MS;
   /** The background work of fixes alongside: following an execution, posting its comment. */
   const inflight = new Set<Promise<void>>();
+  /** Records whose comment is being posted, so it is never posted twice at once. */
+  const posting = new WeakSet<RemediationRecord>();
 
   function describe(request: Pick<RemediationRequest, "action" | "target" | "fingerprint" | "alertName" | "startsAt">): string {
     return `${config.jobGroup}/${request.action} target=${request.target} fingerprint=${request.fingerprint} (${request.alertName}, firing since ${request.startsAt})`;
@@ -284,8 +286,9 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
 
   /** Posts the record's report on its issue. Left unreported (and retried by resume()) when it cannot. */
   async function postReport(record: RemediationRecord): Promise<void> {
-    if (record.incident === undefined || record.report === undefined) return;
+    if (record.incident === undefined || record.report === undefined || record.reported === true || posting.has(record)) return;
     const { incident, report } = record;
+    posting.add(record);
     try {
       await withCommentRetries(() => alongside.comment(incident, report), alongside.sleep);
     } catch (err) {
@@ -294,6 +297,8 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
           `it is retried at the next start of the channel: ${errorMessage(err)}. Outcome: ${report}`
       );
       return;
+    } finally {
+      posting.delete(record);
     }
     record.reported = true;
     settle(record);
@@ -402,6 +407,12 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
         const reason = `could not persist the claim, so nothing was run: ${errorMessage(err)}`;
         log(`[sentinel-remediation] skipped ${describe(request)}: ${reason}`);
         return { status: "not_persisted", reason };
+      }
+
+      // The map keeps one record per fingerprint: a new episode must not take with it the comment an
+      // earlier one still owes its issue
+      if (previous?.incident !== undefined && previous.report !== undefined && previous.reported !== true) {
+        background(() => postReport(previous), `commenting on ${previous.incident}`);
       }
 
       return await remediate(request, record);
