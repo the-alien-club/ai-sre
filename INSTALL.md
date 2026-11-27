@@ -396,12 +396,12 @@ Since 0.12.0 the same channel also files an **SDS issue at alert creation** and 
 - A firing alert that carries a `sentinel_class` and whose (`sentinel_class`, `severity`) is a
   ticket kind in sentinel's `generated/rundeck/incidents.json` gets ONE SDS issue per
   Alertmanager group, before it is pushed to the session. It is found by the label
-  `ALERT{<hash of the group key>}` (an open issue with it is reused) or created, with the labels
+  `ALERT{<hash of the group identity>}` (the group's labels plus its route's class and severity, the same from AM-S and AM-R; the recorded issue is read by key first, an open one is reused) or created, with the labels
   `j:<journey_id>`, `t:<cluster_slug>`, `h:<hop>` and `env:<environment>` when the alert has
   them. The key is in the alert text the session gets (meta `sds_issue`). If filing fails (Jira
   down, the file unreadable) it is logged with the cause, the alert is still delivered, and the
   alert text says so (meta `sds_issue_error`). Same account as the Trivy channel (`JIRA_*`); each
-  Jira call times out after 5 s, the whole filing after 9 s. The group → issue record is
+  Jira call times out after 5 s, the whole filing after 15 s. A re-sent alert whose group still has no issue (Jira was down) is filed then, and its fix starts. The group → issue record is
   `data/alert-tickets.json` (safe to delete: the label finds the issue again).
 - The ticket kinds are read from the sentinel clone (`SRE_SENTINEL_DIR`, §4b) on every use, so
   that clone must be on the VM and kept current (`git pull`); legacy alerts (no `sentinel_class`)
