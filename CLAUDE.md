@@ -790,6 +790,15 @@ Trivy webhooks arrive with `<channel source="trivy-webhook" kind="secret" thread
 - `kind=secret` → `trivy-exposed-secret.md`. Already posted and paged once by the channel: investigate,
   then `reply` in `thread_ts`. Never `escalate`.
 
+**SDS issues for sentinel alerts.** The agent owns Jira for the issues it files, and the Trivy channel is not the
+only writer: the SigNoz channel files ONE SDS issue per Alertmanager group of a ticket-kind sentinel alert before it
+reaches you, and the alert text ends with an `--- SDS issue (this channel) ---` block (meta `sds_issue`).
+- Comment your findings on that issue; never file another for the same group.
+- If the block says filing FAILED (meta `sds_issue_error`), the alert still needs you: say so in your summary,
+  and file the issue by hand if one is warranted.
+- An alert labelled `sentinel_fix="alongside"` has its fix run by the channel with that issue key, and the channel
+  comments the outcome on the issue. Do not run that Rundeck job yourself.
+
 **SigNoz alert name → playbook mapping:**
 - High Error Rate → `high-error-rate.md`
 - High Latency / MCP Latency Anomaly → `high-latency.md`
