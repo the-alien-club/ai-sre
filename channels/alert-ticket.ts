@@ -134,7 +134,12 @@ export interface AlertTicketerDeps {
   /** Writes `records` to disk. @throws when it cannot. */
   persist: () => void;
   loadKinds: () => Promise<TicketKinds>;
-  /** Ceiling on the whole find-or-create, over the per-call bound of the Jira client. */
+  /** The bound on each Jira call (the client's own timeout). */
+  callTimeoutMs: number;
+  /**
+   * Ceiling on the whole filing. At least the three calls it can make (read the record, search,
+   * create), so it never ends while a create is in flight: that create would land unrecorded.
+   */
   budgetMs: number;
   now?: () => number;
   log?: (line: string) => void;
@@ -152,8 +157,14 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** The most Jira calls one filing makes. */
+const CALLS_PER_FILING = 3;
+
 export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
-  const { jira, records, persist, loadKinds, budgetMs, now = Date.now, log = (line: string) => console.error(line) } = deps;
+  const { jira, records, persist, loadKinds, callTimeoutMs, budgetMs, now = Date.now, log = (line: string) => console.error(line) } = deps;
+  if (!Number.isFinite(callTimeoutMs) || callTimeoutMs <= 0 || budgetMs < CALLS_PER_FILING * callTimeoutMs) {
+    throw new RangeError(`the filing budget (${budgetMs} ms) must cover ${CALLS_PER_FILING} Jira calls of ${callTimeoutMs} ms each`);
+  }
   // One find-or-create per group at a time: a second payload of the group waits for the first
   const inflight = new Map<string, Promise<TicketOutcome>>();
 

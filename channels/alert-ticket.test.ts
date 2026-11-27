@@ -13,7 +13,7 @@ import { join } from "node:path";
 import type { AlertmanagerAlert } from "./alert-delivery.js";
 import { createAlertTicketStore, type AlertTicketRecord } from "./alert-ticket-store.js";
 import { createAlertTicketer, groupIdentity, groupLabel, readTicketKinds, scopeLabels, type TicketKinds, type TicketOutcome } from "./alert-ticket.js";
-import { JiraError, type JiraClient, type JiraIssueRef, type NewJiraIssue } from "./jira-client.js";
+import { createJiraClient, JiraError, type JiraClient, type JiraIssueRef, type NewJiraIssue } from "./jira-client.js";
 
 const KINDS: TicketKinds = new Set([JSON.stringify(["hop", "ticket"]), JSON.stringify(["hop", "page"]), JSON.stringify(["journey", "page"])]);
 
@@ -75,7 +75,7 @@ function fakeJira(
   };
 }
 
-function ticketer(jira: JiraClient, options: { records?: Map<string, AlertTicketRecord>; persist?: () => void; kinds?: () => Promise<TicketKinds>; budgetMs?: number } = {}) {
+function ticketer(jira: JiraClient, options: { records?: Map<string, AlertTicketRecord>; persist?: () => void; kinds?: () => Promise<TicketKinds>; budgetMs?: number; callTimeoutMs?: number } = {}) {
   const records = options.records ?? new Map<string, AlertTicketRecord>();
   const logs: string[] = [];
   return {
@@ -86,6 +86,7 @@ function ticketer(jira: JiraClient, options: { records?: Map<string, AlertTicket
       records,
       persist: options.persist ?? (() => {}),
       loadKinds: options.kinds ?? (async () => KINDS),
+      callTimeoutMs: options.callTimeoutMs ?? 100,
       budgetMs: options.budgetMs ?? 1000,
       now: () => Date.UTC(2026, 10, 27, 10, 0),
       log: (line) => logs.push(line),
@@ -227,14 +228,14 @@ test("a create that fails is a failed outcome, and nothing is recorded", async (
 
 test("a hung Jira ends at the budget with a failed outcome naming the timeout", async () => {
   const jira = fakeJira({ search: () => new Promise(() => {}) });
-  const { ticketer: t } = ticketer(jira, { budgetMs: 20 });
+  const { ticketer: t } = ticketer(jira, { budgetMs: 15, callTimeoutMs: 5 });
 
   const started = Date.now();
   const outcome = await t.ticketFor(GROUP, [alert()]);
 
   assert.ok(Date.now() - started < 1000);
   assert.equal(outcome?.status, "failed");
-  assert.match(outcome?.status === "failed" ? outcome.reason : "", /timed out after 20 ms/);
+  assert.match(outcome?.status === "failed" ? outcome.reason : "", /timed out after 15 ms/);
 });
 
 test("an issue that could not be recorded on disk is still returned, with a warning", async () => {
@@ -351,4 +352,30 @@ test("a recorded issue is kept, with a warning, when Jira cannot be read for it"
   assert.equal(again.issueKey, "SDS-1234");
   assert.match(again.warning ?? "", /could not be asked whether SDS-1234 is still open.*HTTP 503/);
   assert.equal(jira.created.length, 1);
+});
+
+test("a budget shorter than the calls a filing can make is refused at construction", () => {
+  const make = (budgetMs: number) => () => createAlertTicketer({ jira: fakeJira(), records: new Map(), persist: () => {}, loadKinds: async () => KINDS, callTimeoutMs: 5000, budgetMs });
+  assert.throws(make(9000), /must cover 3 Jira calls of 5000 ms each/);
+  assert.doesNotThrow(make(15000));
+});
+
+test("a create that hangs after a successful search ends at the call bound, not the budget, so nothing is left in flight", async () => {
+  const hanging = (_url: string, init: RequestInit) =>
+    new Promise<Response>((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal?.reason)));
+  let step = 0;
+  const jira = createJiraClient(
+    { baseUrl: "https://example.atlassian.net", email: "a@b", apiToken: "t" },
+    {
+      timeoutMs: 20,
+      fetch: async (url, init) => (step++ === 0 ? new Response(JSON.stringify({ issues: [] }), { status: 200 }) : hanging(url, init)),
+    }
+  );
+  const { ticketer: t, records } = ticketer(jira, { budgetMs: 60, callTimeoutMs: 20 });
+
+  const outcome = await t.ticketFor(GROUP, [alert()]);
+
+  assert.equal(outcome?.status, "failed");
+  assert.match(outcome?.status === "failed" ? outcome.reason : "", /Jira create issue timed out after 20 ms/);
+  assert.equal(records.size, 0);
 });

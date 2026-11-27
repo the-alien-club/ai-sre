@@ -92,10 +92,10 @@ const KEDB_DIR = process.env.SRE_KEDB_DIR ?? DEFAULT_KEDB_DIR;
 // returns as soon as Rundeck has queued the execution; the job itself runs for up to 30 min.
 const RUNDECK_TIMEOUT_MS = 10 * 1000;
 const AGENT_NOTIFY_TIMEOUT_MS = 10 * 1000;
-// Each Jira call. Filing is a search and maybe a create, and it runs before the push, so the whole
-// of it is capped too: an Alertmanager that waits longer than that retries the notification.
+// Each Jira call. Filing is a read of the recorded issue, a search and a create, and it runs before
+// the push, so the whole of it is capped too, at what its calls can add up to.
 const JIRA_TIMEOUT_MS = 5 * 1000;
-const TICKET_BUDGET_MS = 9 * 1000;
+const TICKET_BUDGET_MS = 3 * JIRA_TIMEOUT_MS;
 const SENTINEL_READ_TIMEOUT_MS = 2 * 1000;
 const SLACK_TIMEOUT_MS = 20 * 1000;
 // A KEDB lookup is two file reads, plus a reload of a few dozen small files when HEAD moved
@@ -122,6 +122,7 @@ const alertTicketer = createAlertTicketer({
   records: alertTicketRecords,
   persist: () => alertTicketStore.save(alertTicketRecords),
   loadKinds: () => readTicketKinds(SENTINEL_DIR, SENTINEL_READ_TIMEOUT_MS),
+  callTimeoutMs: JIRA_TIMEOUT_MS,
   budgetMs: TICKET_BUDGET_MS,
 });
 

@@ -812,7 +812,7 @@ function groupPayload(alerts: AlertmanagerAlert[], from: "am-s" | "am-r"): Alert
 test("two alerts of one group delivered first by different Alertmanagers share one issue", async () => {
   const jira = countingJira();
   const records = new Map<string, AlertTicketRecord>();
-  const ticketer = createAlertTicketer({ jira, records, persist: () => {}, loadKinds: async () => HOP_KINDS, budgetMs: 1000, log: () => {} });
+  const ticketer = createAlertTicketer({ jira, records, persist: () => {}, loadKinds: async () => HOP_KINDS, callTimeoutMs: 100, budgetMs: 1000, log: () => {} });
   const h = harness({ ticketer });
   const first = alert({ ...HOP_DOWN, fingerprint: "aaaaaaaaaaaaaaaa" });
   const second = alert({ ...HOP_DOWN, fingerprint: "bbbbbbbbbbbbbbbb" });
