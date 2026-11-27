@@ -97,3 +97,21 @@ test("issue links point at the site's browse page", () => {
   const jira = createJiraClient(CONFIG, { fetch: stubFetch(200, {}), timeoutMs: 1000 });
   assert.equal(jira.browseUrl("SDS-9"), "https://example.atlassian.net/browse/SDS-9");
 });
+
+test("getIssue reads one issue by key with GET and reports whether its status category is Done", async () => {
+  const calls: Call[] = [];
+  const open = createJiraClient(CONFIG, { fetch: stubFetch(200, { key: "SDS-7", fields: { status: { statusCategory: { key: "indeterminate" } } } }, calls), timeoutMs: 1000 });
+  const done = createJiraClient(CONFIG, { fetch: stubFetch(200, { key: "SDS-7", fields: { status: { statusCategory: { key: "done" } } } }), timeoutMs: 1000 });
+
+  assert.deepEqual(await open.getIssue("SDS-7"), { key: "SDS-7", done: false });
+  assert.deepEqual(await done.getIssue("SDS-7"), { key: "SDS-7", done: true });
+  assert.equal(calls[0].url, "https://example.atlassian.net/rest/api/3/issue/SDS-7?fields=status");
+  assert.equal(calls[0].init.method, "GET");
+  assert.equal(calls[0].init.body, undefined);
+  assert.equal(new Headers(calls[0].init.headers).has("Content-Type"), false);
+});
+
+test("getIssue of an issue that does not exist is a JiraError 404", async () => {
+  const jira = createJiraClient(CONFIG, { fetch: stubFetch(404, { errorMessages: ["Issue does not exist"] }), timeoutMs: 1000 });
+  await assert.rejects(jira.getIssue("SDS-9"), (err: unknown) => err instanceof JiraError && err.status === 404);
+});

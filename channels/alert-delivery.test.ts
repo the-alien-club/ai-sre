@@ -784,6 +784,9 @@ function countingJira(): CountingJira {
       const key = labelled.get(label);
       return key === undefined ? [] : [{ key, summary: "s" }];
     },
+    async getIssue(key) {
+      return { key, done: false };
+    },
     async createIssue(issue) {
       const key = `SDS-${100 + created.length}`;
       created.push(issue.labels);

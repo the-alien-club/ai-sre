@@ -35,8 +35,16 @@ export interface NewJiraIssue {
   description: AdfDocument;
 }
 
+export interface JiraIssueState {
+  key: string;
+  /** The issue's status category is Done. */
+  done: boolean;
+}
+
 export interface JiraClient {
   search(jql: string, maxResults: number): Promise<JiraIssueRef[]>;
+  /** One issue by key. Unlike the search, it sees an issue created a moment ago. @throws JiraError, status 404 when it does not exist. */
+  getIssue(issueKey: string): Promise<JiraIssueState>;
   createIssue(issue: NewJiraIssue): Promise<string>;
   addComment(issueKey: string, body: AdfDocument): Promise<void>;
   browseUrl(issueKey: string): string;
@@ -89,12 +97,13 @@ const SearchResponse = z.object({
   issues: z.array(z.object({ key: z.string(), fields: z.object({ summary: z.string() }) })),
 });
 const CreateResponse = z.object({ key: z.string() });
+const IssueResponse = z.object({ key: z.string(), fields: z.object({ status: z.object({ statusCategory: z.object({ key: z.string() }) }) }) });
 
 export function createJiraClient(config: JiraConfig, options: JiraClientOptions): JiraClient {
   const { fetch: fetchImpl = globalThis.fetch, timeoutMs } = options;
   const authorization = `Basic ${Buffer.from(`${config.email}:${config.apiToken}`).toString("base64")}`;
 
-  async function call(operation: string, path: string, body: unknown): Promise<unknown> {
+  async function call(operation: string, path: string, body?: unknown): Promise<unknown> {
     // Not AbortSignal.timeout(): its timer is unref'd, so a process with nothing else alive
     // could exit before the bound fires. The deadline covers reading the body too.
     const controller = new AbortController();
@@ -105,9 +114,13 @@ export function createJiraClient(config: JiraConfig, options: JiraClientOptions)
     let text: string;
     try {
       response = await fetchImpl(`${config.baseUrl}${path}`, {
-        method: "POST",
-        headers: { Authorization: authorization, Accept: "application/json", "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        method: body === undefined ? "GET" : "POST",
+        headers: {
+          Authorization: authorization,
+          Accept: "application/json",
+          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
       });
       text = await response.text();
@@ -138,6 +151,12 @@ export function createJiraClient(config: JiraConfig, options: JiraClientOptions)
     async search(jql, maxResults) {
       const raw = await call("search", "/rest/api/3/search/jql", { jql, maxResults, fields: ["summary"] });
       return parse("search", SearchResponse, raw).issues.map((i) => ({ key: i.key, summary: i.fields.summary }));
+    },
+
+    async getIssue(issueKey) {
+      const raw = await call("get issue", `/rest/api/3/issue/${encodeURIComponent(issueKey)}?fields=status`);
+      const issue = parse("get issue", IssueResponse, raw);
+      return { key: issue.key, done: issue.fields.status.statusCategory.key === "done" };
     },
 
     async createIssue(issue) {

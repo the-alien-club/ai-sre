@@ -44,14 +44,24 @@ const IDENTITY = groupIdentity(GROUP.groupLabels, alert());
 interface FakeJira extends JiraClient {
   searches: string[];
   created: NewJiraIssue[];
+  /** The issue keys read directly, which is strongly consistent where the search is not. */
+  gets: string[];
 }
 
-function fakeJira(behaviour: { open?: JiraIssueRef[]; search?: () => Promise<JiraIssueRef[]>; create?: () => Promise<string> } = {}): FakeJira {
+function fakeJira(
+  behaviour: { open?: JiraIssueRef[]; search?: () => Promise<JiraIssueRef[]>; create?: () => Promise<string>; get?: (key: string) => Promise<{ key: string; done: boolean }> } = {}
+): FakeJira {
   const searches: string[] = [];
   const created: NewJiraIssue[] = [];
+  const gets: string[] = [];
   return {
     searches,
     created,
+    gets,
+    async getIssue(key) {
+      gets.push(key);
+      return behaviour.get ? behaviour.get(key) : { key, done: false };
+    },
     async search(jql) {
       searches.push(jql);
       return behaviour.search ? behaviour.search() : (behaviour.open ?? []);
@@ -182,7 +192,7 @@ test("the record survives a restart: Jira down afterwards, the recorded issue is
   const before = store.load();
   await ticketer(fakeJira(), { records: before, persist: () => store.save(before) }).ticketer.ticketFor(GROUP, [alert()]);
 
-  const down = fakeJira({ search: () => Promise.reject(new JiraError("search", 503, "Service Unavailable")) });
+  const down = fakeJira({ get: () => Promise.reject(new JiraError("get issue", 503, "Service Unavailable")) });
   const after = createAlertTicketStore({ path, now: clock }).load();
   const { ticketer: restarted, logs } = ticketer(down, { records: after });
   const outcome = filed(await restarted.ticketFor(GROUP, [alert()]));
@@ -290,4 +300,55 @@ test("a missing, malformed or empty incidents.json is an error, never an empty l
   await assert.rejects(readTicketKinds(sentinelClone("not json"), 1000), /is not JSON/);
   await assert.rejects(readTicketKinds(sentinelClone(JSON.stringify({ kinds: [] })), 1000), /expected shape/);
   await assert.rejects(readTicketKinds(sentinelClone(JSON.stringify({ kinds: [{ sentinel_class: "hop" }] })), 1000), /expected shape/);
+});
+
+
+// -- The record is checked first --------------------------------------------------------------
+
+test("a recorded issue is read by key, so a search that has not indexed it yet cannot file a second one", async () => {
+  // Jira's search is eventually consistent: it does not return an issue created seconds ago
+  const jira = fakeJira({ search: async () => [] });
+  const { ticketer: t, records } = ticketer(jira);
+
+  const first = filed(await t.ticketFor(GROUP, [alert()]));
+  const retry = filed(await t.ticketFor(GROUP, [alert({}, { fingerprint: "other" })]));
+
+  assert.equal(jira.created.length, 1);
+  assert.deepEqual([retry.issueKey, retry.created], [first.issueKey, false]);
+  assert.deepEqual(jira.gets, ["SDS-1234"]);
+  assert.equal(jira.searches.length, 1, "searched only for the first, when nothing was recorded");
+  assert.equal(records.size, 1);
+});
+
+test("a recorded issue that was closed is replaced: the label finds an open one or a new one is filed", async () => {
+  const jira = fakeJira({ get: async (key) => ({ key, done: true }) });
+  const { ticketer: t } = ticketer(jira);
+
+  await t.ticketFor(GROUP, [alert()]);
+  const again = filed(await t.ticketFor(GROUP, [alert()]));
+
+  assert.equal(jira.created.length, 2);
+  assert.equal(again.created, true);
+});
+
+test("a recorded issue that no longer exists (404) is replaced the same way", async () => {
+  const jira = fakeJira({ get: () => Promise.reject(new JiraError("get issue", 404, "Issue does not exist")) });
+  const { ticketer: t } = ticketer(jira);
+
+  await t.ticketFor(GROUP, [alert()]);
+  await t.ticketFor(GROUP, [alert()]);
+
+  assert.equal(jira.created.length, 2);
+});
+
+test("a recorded issue is kept, with a warning, when Jira cannot be read for it", async () => {
+  const jira = fakeJira({ get: () => Promise.reject(new JiraError("get issue", 503, "unavailable")) });
+  const { ticketer: t } = ticketer(jira);
+
+  await t.ticketFor(GROUP, [alert()]);
+  const again = filed(await t.ticketFor(GROUP, [alert()]));
+
+  assert.equal(again.issueKey, "SDS-1234");
+  assert.match(again.warning ?? "", /could not be asked whether SDS-1234 is still open.*HTTP 503/);
+  assert.equal(jira.created.length, 1);
 });

@@ -28,7 +28,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { AlertmanagerAlert } from "./alert-delivery.js";
 import type { AlertTicketRecord } from "./alert-ticket-store.js";
-import { adfDocument, type JiraClient } from "./jira-client.js";
+import { adfDocument, JiraError, type JiraClient } from "./jira-client.js";
 import { withTimeout } from "./with-timeout.js";
 
 /** Where the read-only sentinel clone is when SRE_SENTINEL_DIR does not say (INSTALL.md §4b). */
@@ -187,13 +187,32 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
     return { issueKey, created: true };
   }
 
+  /**
+   * The recorded issue when it is still open, read by key: the search is eventually consistent and
+   * may not return an issue created seconds ago, which would file a second one. Otherwise (nothing
+   * recorded, it was closed, it is gone) the label is searched and, failing that, an issue created.
+   */
+  async function locate(identity: string, label: string, alert: AlertmanagerAlert, stored: AlertTicketRecord | undefined): Promise<{ issueKey: string; created: boolean }> {
+    if (stored !== undefined) {
+      let open = false;
+      try {
+        open = !(await jira.getIssue(stored.issueKey)).done;
+      } catch (err) {
+        // Gone is an answer; anything else is not, and the caller falls back on the record
+        if (!(err instanceof JiraError && err.status === 404)) throw err;
+      }
+      if (open) return { issueKey: stored.issueKey, created: false };
+    }
+    return findOrCreate(identity, label, alert);
+  }
+
   async function file(identity: string, alert: AlertmanagerAlert): Promise<TicketOutcome> {
     const label = groupLabel(identity);
     const stored = records.get(identity);
 
     let found: { issueKey: string; created: boolean };
     try {
-      found = await withTimeout(findOrCreate(identity, label, alert), budgetMs, `SDS issue for ${label}`);
+      found = await withTimeout(locate(identity, label, alert, stored), budgetMs, `SDS issue for ${label}`);
     } catch (err) {
       const cause = errorMessage(err);
       if (stored === undefined) {

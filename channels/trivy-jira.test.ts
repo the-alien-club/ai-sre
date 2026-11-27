@@ -31,6 +31,10 @@ class FakeJira implements JiraClient {
     return this.issues.filter((i) => i.labels.some((l) => jql.includes(`"${l}"`))).map((i) => ({ key: i.key, summary: i.summary }));
   }
 
+  async getIssue(key: string): Promise<{ key: string; done: boolean }> {
+    return { key, done: false };
+  }
+
   async createIssue(issue: NewJiraIssue): Promise<string> {
     if (this.failFor.has(issue.summary)) throw new Error("HTTP 500");
     const key = `SDS-${this.issues.length + 1}`;
