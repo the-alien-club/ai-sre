@@ -1,0 +1,239 @@
+// One SDS issue per Alertmanager group, filed by this channel when the alert is accepted, before
+// anything reaches the Claude session.
+//
+// Leo's 10-28 rule: no Alertmanager writes Jira, the agent owns it. And it is done here, in code,
+// rather than by the session: it must work while the session is down, and the issue key has to
+// exist before a fix can run `incident=<key>` (sentinel-remediation.ts).
+//
+// Which alerts: a firing alert that carries a sentinel_class and whose (sentinel_class, severity)
+// is a ticket kind in sentinel's generated/rundeck/incidents.json, the same list Rundeck's breaker
+// counts open incidents by. The list is read from the sentinel clone the KEDB already uses
+// (SRE_SENTINEL_DIR) at each use, so a `git pull` of that clone is picked up and an unreadable one
+// is reported on the alert instead of silently filing nothing. Legacy alerts (no sentinel_class)
+// are out of scope: they are held and pushed on their own path.
+//
+// Find or create: the issue carries the label ALERT{<hash of the group key>}; an open issue with
+// it is reused, else one is created. Both Alertmanagers deliver each alert and alert-delivery.ts
+// drops the second copy before this runs, so a group files once; the label lookup also makes a
+// retry after a timeout (which may have created the issue) find it instead of filing another.
+//
+// A failure never stops the alert: it is logged with its cause, returned as a `failed` outcome,
+// and the session is told in the alert text.
+
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { z } from "zod";
+import type { AlertmanagerAlert } from "./alert-delivery.js";
+import type { AlertTicketRecord } from "./alert-ticket-store.js";
+import { adfDocument, type JiraClient } from "./jira-client.js";
+import { withTimeout } from "./with-timeout.js";
+
+/** Where the read-only sentinel clone is when SRE_SENTINEL_DIR does not say (INSTALL.md §4b). */
+export const DEFAULT_SENTINEL_DIR = "/home/sre-agent/repos/sentinel";
+
+export const ALERT_JIRA_PROJECT = "SDS";
+export const ALERT_JIRA_ISSUE_TYPE = "Task";
+
+const LABEL_VALUE_MAX_CHARS = 100;
+const SUMMARY_MAX_CHARS = 200;
+const KINDS_RELATIVE_PATH = ["generated", "rundeck", "incidents.json"] as const;
+
+export type TicketOutcome =
+  | {
+      status: "filed";
+      issueKey: string;
+      url: string;
+      created: boolean;
+      /** Set when the issue could not be confirmed open or could not be recorded; it is shown to the session. */
+      warning: string | undefined;
+    }
+  | { status: "failed"; reason: string };
+
+// -- Which alerts are ticket kinds -------------------------------------------
+
+const IncidentKinds = z.object({
+  kinds: z.array(z.object({ sentinel_class: z.string(), severity: z.string() })).min(1),
+});
+
+export type TicketKinds = Set<string>;
+
+function kindKey(sentinelClass: string, severity: string): string {
+  return JSON.stringify([sentinelClass, severity]);
+}
+
+/**
+ * Reads sentinel's ticket kinds from a clone of its repo.
+ * @throws Error when the file is missing, not JSON, or empty: an empty list would mean no ticket, ever.
+ */
+export async function readTicketKinds(sentinelDir: string, timeoutMs: number): Promise<TicketKinds> {
+  const path = join(sentinelDir, ...KINDS_RELATIVE_PATH);
+  const text = await withTimeout(readFile(path, "utf8"), timeoutMs, `reading ${path}`);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`${path} is not JSON: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const parsed = IncidentKinds.safeParse(raw);
+  if (!parsed.success) throw new Error(`${path} does not have the expected shape: ${parsed.error.issues[0].message}`);
+  return new Set(parsed.data.kinds.map((kind) => kindKey(kind.sentinel_class, kind.severity)));
+}
+
+// -- Group identity and issue content ------------------------------------------
+
+/** The label that finds a group's issue. A hash: group keys hold braces, quotes and spaces. */
+export function groupLabel(groupKey: string): string {
+  return `ALERT{${createHash("sha256").update(groupKey).digest("hex").slice(0, 16)}}`;
+}
+
+/** A Jira label value: no whitespace, bounded. Alert label values are the sender's. */
+function labelValue(value: string): string {
+  return value.replace(/\s+/g, "_").slice(0, LABEL_VALUE_MAX_CHARS);
+}
+
+/** The scope labels: j: journey, t: cluster, h: hop, env: environment, each only when the alert has it. */
+export function scopeLabels(labels: Record<string, string>): string[] {
+  const scope: Array<[string, string | undefined]> = [
+    ["j", labels.journey_id],
+    ["t", labels.cluster_slug],
+    ["h", labels.hop],
+    ["env", labels.environment],
+  ];
+  return scope.filter(([, value]) => value !== undefined && value !== "").map(([prefix, value]) => `${prefix}:${labelValue(value as string)}`);
+}
+
+function summaryFor(alert: AlertmanagerAlert): string {
+  const name = alert.labels.alertname ?? "Alert";
+  const scope = scopeLabels(alert.labels)
+    .filter((label) => !label.startsWith("env:"))
+    .map((label) => label.slice(label.indexOf(":") + 1));
+  const env = alert.labels.environment ? ` [${alert.labels.environment}]` : "";
+  return `${name}${scope.length > 0 ? ` (${scope.join(", ")})` : ""}${env}`.slice(0, SUMMARY_MAX_CHARS);
+}
+
+// -- The ticketer ---------------------------------------------------------------
+
+export interface AlertTicketerDeps {
+  jira: JiraClient;
+  /** groupKey → record; the caller loads it from the store. */
+  records: Map<string, AlertTicketRecord>;
+  /** Writes `records` to disk. @throws when it cannot. */
+  persist: () => void;
+  loadKinds: () => Promise<TicketKinds>;
+  /** Ceiling on the whole find-or-create, over the per-call bound of the Jira client. */
+  budgetMs: number;
+  now?: () => number;
+  log?: (line: string) => void;
+}
+
+export interface AlertTicketer {
+  /**
+   * The issue for the group the firing `alerts` belong to, filed if it does not exist yet; undefined
+   * when none of them is of a ticket kind. Never throws: a failure is the `failed` outcome.
+   */
+  ticketFor(groupKey: string | undefined, alerts: AlertmanagerAlert[]): Promise<TicketOutcome | undefined>;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
+  const { jira, records, persist, loadKinds, budgetMs, now = Date.now, log = (line: string) => console.error(line) } = deps;
+  // One find-or-create per group at a time: a second payload of the group waits for the first
+  const inflight = new Map<string, Promise<TicketOutcome>>();
+
+  async function findOrCreate(groupKey: string, label: string, alert: AlertmanagerAlert): Promise<{ issueKey: string; created: boolean }> {
+    const [open] = await jira.search(`project = ${ALERT_JIRA_PROJECT} AND labels = "${label}" AND statusCategory != Done ORDER BY created ASC`, 1);
+    if (open) return { issueKey: open.key, created: false };
+
+    const issueKey = await jira.createIssue({
+      project: ALERT_JIRA_PROJECT,
+      issueType: ALERT_JIRA_ISSUE_TYPE,
+      summary: summaryFor(alert),
+      labels: [label, ...scopeLabels(alert.labels)],
+      description: adfDocument([
+        {
+          paragraph:
+            "Filed by the SRE agent when this Alertmanager group first fired: one issue per group, and the agent comments what it does about it here. " +
+            "Close it once the condition is resolved.",
+        },
+        {
+          bullets: [
+            `Alert: ${alert.labels.alertname ?? "unknown"}`,
+            `Class / severity: ${alert.labels.sentinel_class ?? "none"} / ${alert.labels.severity ?? "unknown"}`,
+            `Firing since: ${alert.startsAt}`,
+            `Group key: ${groupKey}`,
+            ...(alert.annotations.summary ? [`Summary: ${alert.annotations.summary}`] : []),
+            ...(alert.generatorURL ? [`Source: ${alert.generatorURL}`] : []),
+          ],
+        },
+      ]),
+    });
+    return { issueKey, created: true };
+  }
+
+  async function file(groupKey: string, alert: AlertmanagerAlert): Promise<TicketOutcome> {
+    const label = groupLabel(groupKey);
+    const stored = records.get(groupKey);
+
+    let found: { issueKey: string; created: boolean };
+    try {
+      found = await withTimeout(findOrCreate(groupKey, label, alert), budgetMs, `SDS issue for ${label}`);
+    } catch (err) {
+      const cause = errorMessage(err);
+      if (stored === undefined) {
+        log(`[alert-ticket] ERROR: could not file an SDS issue for group ${label}: ${cause}`);
+        return { status: "failed", reason: cause };
+      }
+      // The issue exists: say so, and say that it could not be confirmed open
+      const warning = `Jira could not be asked whether ${stored.issueKey} is still open (${cause}); it is used as recorded`;
+      log(`[alert-ticket] WARNING: group ${label}: ${warning}`);
+      return { status: "filed", issueKey: stored.issueKey, url: jira.browseUrl(stored.issueKey), created: false, warning };
+    }
+
+    let warning: string | undefined;
+    records.set(groupKey, { groupKey, label, issueKey: found.issueKey, recordedAt: now() });
+    try {
+      persist();
+    } catch (err) {
+      // Not fatal: the label finds the issue again after a restart
+      warning = `the issue could not be recorded on disk (${errorMessage(err)}); it is found again by its label`;
+      log(`[alert-ticket] WARNING: group ${label}: ${warning}`);
+    }
+    log(`[alert-ticket] ${found.created ? "created" : "found"} ${found.issueKey} for group ${label}`);
+    return { status: "filed", issueKey: found.issueKey, url: jira.browseUrl(found.issueKey), created: found.created, warning };
+  }
+
+  return {
+    async ticketFor(groupKey, alerts) {
+      const candidates = alerts.filter((alert) => alert.status === "firing" && alert.labels.sentinel_class);
+      if (candidates.length === 0) return undefined;
+
+      let kinds: TicketKinds;
+      try {
+        kinds = await loadKinds();
+      } catch (err) {
+        const reason = `cannot tell whether the alert is a ticket kind: ${errorMessage(err)}`;
+        log(`[alert-ticket] ERROR: no SDS issue filed: ${reason}`);
+        return { status: "failed", reason };
+      }
+
+      const ticketable = candidates.find((alert) => kinds.has(kindKey(alert.labels.sentinel_class, alert.labels.severity ?? "")));
+      if (ticketable === undefined) return undefined;
+
+      if (groupKey === undefined || groupKey === "") {
+        const reason = "the Alertmanager payload has no groupKey, so the group cannot be identified";
+        log(`[alert-ticket] ERROR: no SDS issue filed: ${reason}`);
+        return { status: "failed", reason };
+      }
+
+      const running = inflight.get(groupKey);
+      if (running !== undefined) return running;
+      const work = file(groupKey, ticketable).finally(() => inflight.delete(groupKey));
+      inflight.set(groupKey, work);
+      return work;
+    },
+  };
+}
