@@ -202,12 +202,15 @@ test("concurrent deliveries of one alert start one run", async () => {
 test("the dedupe survives a restart, through the store on disk", async () => {
   const path = join(mkdtempSync(join(tmpdir(), "sre-remediation-")), "sentinel-remediations.json");
   const first = fakeRundeck();
-  const store = createRemediationStore({ path });
+  // The harness clock is fixed at 2026-10-28 09:00; the store ages records by its own clock, so it
+  // gets the same one (on the real clock the record is older than the store's 30 days and is dropped)
+  const clock = () => Date.UTC(2026, 9, 28, 9, 0);
+  const store = createRemediationStore({ path, now: clock });
   const before = store.load();
   await harness(first, { records: before, persist: () => store.save(before) }).remediator.handle(alert());
 
   const second = fakeRundeck();
-  const after = createRemediationStore({ path }).load();
+  const after = createRemediationStore({ path, now: clock }).load();
   const repeat = await harness(second, { records: after }).remediator.handle(alert());
 
   assert.equal(first.runs.length, 1);
