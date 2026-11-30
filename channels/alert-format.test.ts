@@ -105,7 +105,7 @@ test("a group event with no alert is refused", () => {
 // -- The SDS issue block --------------------------------------------------------------------
 
 test("a filed issue is named after the KEDB block, outside the untrusted payload, with sds_issue in the meta", () => {
-  const ticket = { status: "filed" as const, issueKey: "SDS-1234", url: "https://example.atlassian.net/browse/SDS-1234", created: true, warning: undefined };
+  const ticket = { status: "filed" as const, issueKey: "SDS-1234", url: "https://example.atlassian.net/browse/SDS-1234", created: true, regressionOf: undefined, warning: undefined };
 
   const { content, meta } = composeGroupEvent([{ alert: alert(), kedb: NONE }], "firing", ticket);
 
@@ -116,7 +116,7 @@ test("a filed issue is named after the KEDB block, outside the untrusted payload
 });
 
 test("a reused issue and a warning are stated", () => {
-  const ticket = { status: "filed" as const, issueKey: "SDS-1000", url: "https://example.atlassian.net/browse/SDS-1000", created: false, warning: "Jira could not be asked" };
+  const ticket = { status: "filed" as const, issueKey: "SDS-1000", url: "https://example.atlassian.net/browse/SDS-1000", created: false, regressionOf: undefined, warning: "Jira could not be asked" };
 
   const { content } = composeGroupEvent([{ alert: alert(), kedb: NONE }], "firing", ticket);
 
@@ -136,7 +136,7 @@ test("a failed filing is visible in the alert text and the meta, flattened to on
 });
 
 test("the issue covers a whole group event, and no ticket leaves the event as it was", () => {
-  const ticket = { status: "filed" as const, issueKey: "SDS-1", url: "https://example.atlassian.net/browse/SDS-1", created: true, warning: undefined };
+  const ticket = { status: "filed" as const, issueKey: "SDS-1", url: "https://example.atlassian.net/browse/SDS-1", created: true, regressionOf: undefined, warning: undefined };
   const items = [
     { alert: alert(), kedb: NONE },
     { alert: alert({ fingerprint: "b" }), kedb: NONE },
@@ -149,4 +149,13 @@ test("the issue covers a whole group event, and no ticket leaves the event as it
   assert.equal(withTicket.meta.sds_issue, "SDS-1");
   assert.equal("sds_issue" in without.meta, false);
   assert.doesNotMatch(without.content, /SDS issue/);
+});
+
+test("a regression issue says which closed issue it regresses and that the old one is left alone", () => {
+  const ticket = { status: "filed" as const, issueKey: "SDS-2000", url: "https://example.atlassian.net/browse/SDS-2000", created: true, regressionOf: "SDS-1000", warning: undefined };
+
+  const { content, meta } = composeGroupEvent([{ alert: alert(), kedb: NONE }], "firing", ticket);
+
+  assert.equal(meta.sds_issue, "SDS-2000");
+  assert.match(content, /Filed a NEW issue SDS-2000 .* a regression of SDS-1000, which was closed and is left as it is/);
 });

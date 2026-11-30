@@ -25,6 +25,8 @@ export interface AdfDocument {
 export interface JiraIssueRef {
   key: string;
   summary: string;
+  /** The issue's status category is Done. */
+  done: boolean;
 }
 
 export interface NewJiraIssue {
@@ -46,6 +48,10 @@ export interface JiraClient {
   /** One issue by key. Unlike the search, it sees an issue created a moment ago. @throws JiraError, status 404 when it does not exist. */
   getIssue(issueKey: string): Promise<JiraIssueState>;
   createIssue(issue: NewJiraIssue): Promise<string>;
+  /** The names of the issue link types the site defines, such as `Relates`. */
+  linkTypes(): Promise<string[]>;
+  /** Links two issues with a link type from linkTypes(). */
+  linkIssues(link: { type: string; inwardKey: string; outwardKey: string }): Promise<void>;
   addComment(issueKey: string, body: AdfDocument): Promise<void>;
   browseUrl(issueKey: string): string;
 }
@@ -93,11 +99,13 @@ export function readJiraConfig(env: NodeJS.ProcessEnv): JiraConfig {
   return { baseUrl, email: env.JIRA_USER_EMAIL as string, apiToken: env.JIRA_API_TOKEN as string };
 }
 
+const StatusField = z.object({ statusCategory: z.object({ key: z.string() }) });
 const SearchResponse = z.object({
-  issues: z.array(z.object({ key: z.string(), fields: z.object({ summary: z.string() }) })),
+  issues: z.array(z.object({ key: z.string(), fields: z.object({ summary: z.string(), status: StatusField }) })),
 });
 const CreateResponse = z.object({ key: z.string() });
-const IssueResponse = z.object({ key: z.string(), fields: z.object({ status: z.object({ statusCategory: z.object({ key: z.string() }) }) }) });
+const LinkTypesResponse = z.object({ issueLinkTypes: z.array(z.object({ name: z.string() })) });
+const IssueResponse = z.object({ key: z.string(), fields: z.object({ status: StatusField }) });
 
 export function createJiraClient(config: JiraConfig, options: JiraClientOptions): JiraClient {
   const { fetch: fetchImpl = globalThis.fetch, timeoutMs } = options;
@@ -149,8 +157,8 @@ export function createJiraClient(config: JiraConfig, options: JiraClientOptions)
 
   return {
     async search(jql, maxResults) {
-      const raw = await call("search", "/rest/api/3/search/jql", { jql, maxResults, fields: ["summary"] });
-      return parse("search", SearchResponse, raw).issues.map((i) => ({ key: i.key, summary: i.fields.summary }));
+      const raw = await call("search", "/rest/api/3/search/jql", { jql, maxResults, fields: ["summary", "status"] });
+      return parse("search", SearchResponse, raw).issues.map((i) => ({ key: i.key, summary: i.fields.summary, done: i.fields.status.statusCategory.key === "done" }));
     },
 
     async getIssue(issueKey) {
@@ -170,6 +178,19 @@ export function createJiraClient(config: JiraConfig, options: JiraClientOptions)
         },
       });
       return parse("create issue", CreateResponse, raw).key;
+    },
+
+    async linkTypes() {
+      const raw = await call("list link types", "/rest/api/3/issueLinkType");
+      return parse("list link types", LinkTypesResponse, raw).issueLinkTypes.map((type) => type.name);
+    },
+
+    async linkIssues(link) {
+      await call("link issues", "/rest/api/3/issueLink", {
+        type: { name: link.type },
+        inwardIssue: { key: link.inwardKey },
+        outwardIssue: { key: link.outwardKey },
+      });
     },
 
     async addComment(issueKey, body) {

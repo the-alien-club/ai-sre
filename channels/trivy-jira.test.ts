@@ -28,8 +28,14 @@ class FakeJira implements JiraClient {
 
   async search(jql: string): Promise<JiraIssueRef[]> {
     this.queries.push(jql);
-    return this.issues.filter((i) => i.labels.some((l) => jql.includes(`"${l}"`))).map((i) => ({ key: i.key, summary: i.summary }));
+    return this.issues.filter((i) => i.labels.some((l) => jql.includes(`"${l}"`))).map((i) => ({ key: i.key, summary: i.summary, done: false }));
   }
+
+  async linkTypes(): Promise<string[]> {
+    return [];
+  }
+
+  async linkIssues(): Promise<void> {}
 
   async getIssue(key: string): Promise<{ key: string; done: boolean }> {
     return { key, done: false };

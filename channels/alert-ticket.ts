@@ -12,6 +12,14 @@
 // is reported on the alert instead of silently filing nothing. Legacy alerts (no sentinel_class)
 // are out of scope: they are held and pushed on their own path.
 //
+// One incident, one issue, until it is closed: the same group identity coming back
+// - with no issue: creates one;
+// - with its latest issue not closed (status category not Done): comments the new episode on it;
+// - with its latest issue closed: that is a REGRESSION. A NEW issue is created, labelled `regression`,
+//   linked to the closed one and naming it. The closed issue is never reopened or transitioned (the
+//   client has no call that could), and later repeats comment on the regression issue, which is
+//   then the latest.
+//
 // Find or create: the issue carries the label ALERT{<hash of the group identity>}. The identity is
 // the group's labels and its route's class and severity, NOT Alertmanager's group key: AM-S and AM-R
 // write different keys for one group (the route path differs) and either may deliver a given alert
@@ -28,7 +36,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { AlertmanagerAlert } from "./alert-delivery.js";
 import type { AlertTicketRecord } from "./alert-ticket-store.js";
-import { adfDocument, JiraError, type JiraClient } from "./jira-client.js";
+import { adfDocument, JiraError, type JiraClient, type NewJiraIssue } from "./jira-client.js";
 import { withTimeout } from "./with-timeout.js";
 
 /** Where the read-only sentinel clone is when SRE_SENTINEL_DIR does not say (INSTALL.md §4b). */
@@ -36,6 +44,10 @@ export const DEFAULT_SENTINEL_DIR = "/home/sre-agent/repos/sentinel";
 
 export const ALERT_JIRA_PROJECT = "SDS";
 export const ALERT_JIRA_ISSUE_TYPE = "Task";
+/** The label of an issue filed because the group's previous issue was closed. */
+export const REGRESSION_LABEL = "regression";
+/** The Jira link type that ties a regression to the issue it regresses; read from the site, never assumed. */
+export const REGRESSION_LINK_TYPE = "Relates";
 
 const LABEL_VALUE_MAX_CHARS = 100;
 const SUMMARY_MAX_CHARS = 200;
@@ -47,7 +59,9 @@ export type TicketOutcome =
       issueKey: string;
       url: string;
       created: boolean;
-      /** Set when the issue could not be confirmed open or could not be recorded; it is shown to the session. */
+      /** The closed issue this one is a regression of; undefined unless it was created for a regression. */
+      regressionOf: string | undefined;
+      /** Set when the issue could not be confirmed or recorded, or a comment could not be posted; shown to the session. */
       warning: string | undefined;
     }
   | { status: "failed"; reason: string };
@@ -174,20 +188,41 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
   // One find-or-create per group at a time: a second payload of the group waits for the first
   const inflight = new Map<string, Promise<TicketOutcome>>();
 
-  async function findOrCreate(identity: string, label: string, alert: AlertmanagerAlert): Promise<{ issueKey: string; created: boolean }> {
-    const [open] = await jira.search(`project = ${ALERT_JIRA_PROJECT} AND labels = "${label}" AND statusCategory != Done ORDER BY created ASC`, 1);
-    if (open) return { issueKey: open.key, created: false };
+  interface Existing {
+    issueKey: string;
+    done: boolean;
+  }
 
-    const issueKey = await jira.createIssue({
+  /**
+   * The group's LATEST issue, whatever its status. The recorded one is read by key first (the search
+   * is eventually consistent and may not return an issue created seconds ago); only a 404 on that,
+   * meaning it was deleted, falls to the label, newest first. undefined when none exists at all.
+   */
+  async function latestIssue(label: string, stored: AlertTicketRecord | undefined): Promise<Existing | undefined> {
+    if (stored !== undefined) {
+      try {
+        const issue = await jira.getIssue(stored.issueKey);
+        return { issueKey: issue.key, done: issue.done };
+      } catch (err) {
+        if (!(err instanceof JiraError && err.status === 404)) throw err;
+      }
+    }
+    const [newest] = await jira.search(`project = ${ALERT_JIRA_PROJECT} AND labels = "${label}" ORDER BY created DESC`, 1);
+    return newest === undefined ? undefined : { issueKey: newest.key, done: newest.done };
+  }
+
+  function newIssue(identity: string, label: string, alert: AlertmanagerAlert, regressionOf: string | undefined): NewJiraIssue {
+    return {
       project: ALERT_JIRA_PROJECT,
       issueType: ALERT_JIRA_ISSUE_TYPE,
-      summary: summaryFor(alert),
-      labels: [label, ...scopeLabels(alert.labels)],
+      summary: `${regressionOf === undefined ? "" : "Regression: "}${summaryFor(alert)}`.slice(0, SUMMARY_MAX_CHARS),
+      labels: [label, ...scopeLabels(alert.labels), ...(regressionOf === undefined ? [] : [REGRESSION_LABEL])],
       description: adfDocument([
         {
           paragraph:
-            "Filed by the SRE agent when this Alertmanager group first fired: one issue per group, and the agent comments what it does about it here. " +
-            "Close it once the condition is resolved.",
+            regressionOf === undefined
+              ? "Filed by the SRE agent when this Alertmanager group first fired: one issue per group while it is open, and the agent comments what it does about it here. Close it once the condition is resolved."
+              : `This condition came back after ${regressionOf} was closed: a regression of ${regressionOf}, which is left as it is. The agent comments here while this issue is open.`,
         },
         {
           bullets: [
@@ -195,64 +230,104 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
             `Class / severity: ${alert.labels.sentinel_class ?? "none"} / ${alert.labels.severity ?? "unknown"}`,
             `Firing since: ${alert.startsAt}`,
             `Group: ${identity}`,
+            ...(regressionOf === undefined ? [] : [`Regression of: ${regressionOf}`]),
             ...(alert.annotations.summary ? [`Summary: ${alert.annotations.summary}`] : []),
             ...(alert.generatorURL ? [`Source: ${alert.generatorURL}`] : []),
           ],
         },
       ]),
-    });
-    return { issueKey, created: true };
+    };
   }
 
-  /**
-   * The recorded issue when it is still open, read by key: the search is eventually consistent and
-   * may not return an issue created seconds ago, which would file a second one. Otherwise (nothing
-   * recorded, it was closed, it is gone) the label is searched and, failing that, an issue created.
-   */
-  async function locate(identity: string, label: string, alert: AlertmanagerAlert, stored: AlertTicketRecord | undefined): Promise<{ issueKey: string; created: boolean }> {
-    if (stored !== undefined) {
-      let open = false;
-      try {
-        open = !(await jira.getIssue(stored.issueKey)).done;
-      } catch (err) {
-        // Gone is an answer; anything else is not, and the caller falls back on the record
-        if (!(err instanceof JiraError && err.status === 404)) throw err;
+  interface Placed {
+    issueKey: string;
+    created: boolean;
+    regressionOf: string | undefined;
+  }
+
+  /** Finds the group's latest issue and, when there is none or it is closed, creates the issue the case calls for. */
+  async function place(identity: string, label: string, alert: AlertmanagerAlert, stored: AlertTicketRecord | undefined): Promise<Placed> {
+    const latest = await latestIssue(label, stored);
+    if (latest !== undefined && !latest.done) return { issueKey: latest.issueKey, created: false, regressionOf: undefined };
+    const regressionOf = latest?.issueKey;
+    return { issueKey: await jira.createIssue(newIssue(identity, label, alert, regressionOf)), created: true, regressionOf };
+  }
+
+  /** Links a regression to the issue it regresses. A site without the link type, or a failed link, is a warning: the description names it. */
+  async function linkRegression(issueKey: string, previousKey: string): Promise<string | undefined> {
+    try {
+      if (!(await jira.linkTypes()).includes(REGRESSION_LINK_TYPE)) {
+        return `the site has no "${REGRESSION_LINK_TYPE}" issue link type, so ${issueKey} is not linked to ${previousKey} (its description names it)`;
       }
-      if (open) return { issueKey: stored.issueKey, created: false };
+      await jira.linkIssues({ type: REGRESSION_LINK_TYPE, inwardKey: previousKey, outwardKey: issueKey });
+      return undefined;
+    } catch (err) {
+      return `could not link ${issueKey} to ${previousKey} (${errorMessage(err)}); its description names it`;
     }
-    return findOrCreate(identity, label, alert);
   }
 
-  async function file(identity: string, alert: AlertmanagerAlert): Promise<TicketOutcome> {
+  /** The comment a repeat leaves on the group's open issue. Never a transition. */
+  function recurrenceComment(alerts: AlertmanagerAlert[]) {
+    return adfDocument([
+      { paragraph: `The condition fired again at ${new Date(now()).toISOString()}.` },
+      {
+        bullets: alerts.map(
+          (alert) => `${alert.labels.alertname ?? "unknown"} (severity ${alert.labels.severity ?? "unknown"}), firing since ${alert.startsAt}, fingerprint ${alert.fingerprint}`
+        ),
+      },
+    ]);
+  }
+
+  async function file(identity: string, alerts: AlertmanagerAlert[]): Promise<TicketOutcome> {
     const label = groupLabel(identity);
     const stored = records.get(identity);
 
-    let found: { issueKey: string; created: boolean };
+    let placed: Placed;
     try {
-      found = await withTimeout(locate(identity, label, alert, stored), budgetMs, `SDS issue for ${label}`);
+      placed = await withTimeout(place(identity, label, alerts[0], stored), budgetMs, `SDS issue for ${label}`);
     } catch (err) {
       const cause = errorMessage(err);
       if (stored === undefined) {
         log(`[alert-ticket] ERROR: could not file an SDS issue for group ${label}: ${cause}`);
         return { status: "failed", reason: cause };
       }
-      // The issue exists: say so, and say that it could not be confirmed open
-      const warning = `Jira could not be asked whether ${stored.issueKey} is still open (${cause}); it is used as recorded`;
+      // The issue exists: say so, and say that it could not be confirmed
+      const warning = `Jira could not be asked about ${stored.issueKey} (${cause}); it is used as recorded`;
       log(`[alert-ticket] WARNING: group ${label}: ${warning}`);
-      return { status: "filed", issueKey: stored.issueKey, url: jira.browseUrl(stored.issueKey), created: false, warning };
+      return { status: "filed", issueKey: stored.issueKey, url: jira.browseUrl(stored.issueKey), created: false, regressionOf: undefined, warning };
     }
 
-    let warning: string | undefined;
-    records.set(identity, { identity, label, issueKey: found.issueKey, recordedAt: now() });
+    const warnings: string[] = [];
+    records.set(identity, { identity, label, issueKey: placed.issueKey, recordedAt: now() });
     try {
       persist();
     } catch (err) {
       // Not fatal: the label finds the issue again after a restart
-      warning = `the issue could not be recorded on disk (${errorMessage(err)}); it is found again by its label`;
-      log(`[alert-ticket] WARNING: group ${label}: ${warning}`);
+      warnings.push(`the issue could not be recorded on disk (${errorMessage(err)}); it is found again by its label`);
     }
-    log(`[alert-ticket] ${found.created ? "created" : "found"} ${found.issueKey} for group ${label}`);
-    return { status: "filed", issueKey: found.issueKey, url: jira.browseUrl(found.issueKey), created: found.created, warning };
+
+    // What follows is bounded by the client's own call timeout, and only ever a warning
+    if (placed.regressionOf !== undefined) {
+      const linkWarning = await linkRegression(placed.issueKey, placed.regressionOf);
+      if (linkWarning !== undefined) warnings.push(linkWarning);
+    } else if (!placed.created) {
+      try {
+        await jira.addComment(placed.issueKey, recurrenceComment(alerts));
+      } catch (err) {
+        warnings.push(`could not comment on ${placed.issueKey} to record the repeat (${errorMessage(err)})`);
+      }
+    }
+    for (const warning of warnings) log(`[alert-ticket] WARNING: group ${label}: ${warning}`);
+    const what = placed.regressionOf !== undefined ? `created ${placed.issueKey}, a regression of ${placed.regressionOf},` : placed.created ? `created ${placed.issueKey}` : `commented on ${placed.issueKey}`;
+    log(`[alert-ticket] ${what} for group ${label}`);
+    return {
+      status: "filed",
+      issueKey: placed.issueKey,
+      url: jira.browseUrl(placed.issueKey),
+      created: placed.created,
+      regressionOf: placed.regressionOf,
+      warning: warnings.length > 0 ? warnings.join("; ") : undefined,
+    };
   }
 
   return {
@@ -269,12 +344,12 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
         return { status: "failed", reason };
       }
 
-      const ticketable = candidates.find((alert) => kinds.has(kindKey(alert.labels.sentinel_class, alert.labels.severity ?? "")));
-      if (ticketable === undefined) return undefined;
+      const ticketable = candidates.filter((alert) => kinds.has(kindKey(alert.labels.sentinel_class, alert.labels.severity ?? "")));
+      if (ticketable.length === 0) return undefined;
 
       let identity: string;
       try {
-        identity = groupIdentity(group.groupLabels, ticketable);
+        identity = groupIdentity(group.groupLabels, ticketable[0]);
       } catch (err) {
         const reason = errorMessage(err);
         log(`[alert-ticket] ERROR: no SDS issue filed: ${reason}`);

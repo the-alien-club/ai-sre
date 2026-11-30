@@ -147,7 +147,9 @@ function withTicket(event: AlertEvent, ticket: TicketOutcome): AlertEvent {
   }
   const block = [
     "--- SDS issue (this channel) ---",
-    `${ticket.created ? "Filed" : "Found the open"} issue ${ticket.issueKey} for this alert's group: ${ticket.url}`,
+    ticket.regressionOf !== undefined
+      ? `Filed a NEW issue ${ticket.issueKey} for this alert's group: ${ticket.url}. It is a regression of ${ticket.regressionOf}, which was closed and is left as it is.`
+      : `${ticket.created ? "Filed" : "Found the open"} issue ${ticket.issueKey} for this alert's group: ${ticket.url}`,
     ...(ticket.warning ? [`Warning: ${singleLine(ticket.warning)}`] : []),
     "Comment findings on it rather than filing another.",
     "--- end SDS issue ---",

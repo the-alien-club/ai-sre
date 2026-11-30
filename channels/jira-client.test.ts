@@ -40,15 +40,15 @@ test("the base URL must be an https site root", () => {
 test("search posts the JQL with basic auth and a deadline", async () => {
   const calls: Call[] = [];
   const jira = createJiraClient(CONFIG, {
-    fetch: stubFetch(200, { issues: [{ key: "SDS-1", fields: { summary: "s" } }] }, calls),
+    fetch: stubFetch(200, { issues: [{ key: "SDS-1", fields: { summary: "s", status: { statusCategory: { key: "done" } } } }] }, calls),
     timeoutMs: 1000,
   });
 
-  assert.deepEqual(await jira.search('labels = "trivy"', 1), [{ key: "SDS-1", summary: "s" }]);
+  assert.deepEqual(await jira.search('labels = "trivy"', 1), [{ key: "SDS-1", summary: "s", done: true }]);
   const [{ url, init }] = calls;
   assert.equal(url, "https://example.atlassian.net/rest/api/3/search/jql");
   assert.equal(new Headers(init.headers).get("Authorization"), `Basic ${Buffer.from("sre@example.com:token").toString("base64")}`);
-  assert.deepEqual(JSON.parse(init.body as string), { jql: 'labels = "trivy"', maxResults: 1, fields: ["summary"] });
+  assert.deepEqual(JSON.parse(init.body as string), { jql: 'labels = "trivy"', maxResults: 1, fields: ["summary", "status"] });
   assert.ok(init.signal instanceof AbortSignal);
 });
 
@@ -114,4 +114,18 @@ test("getIssue reads one issue by key with GET and reports whether its status ca
 test("getIssue of an issue that does not exist is a JiraError 404", async () => {
   const jira = createJiraClient(CONFIG, { fetch: stubFetch(404, { errorMessages: ["Issue does not exist"] }), timeoutMs: 1000 });
   await assert.rejects(jira.getIssue("SDS-9"), (err: unknown) => err instanceof JiraError && err.status === 404);
+});
+
+test("linkTypes lists the link type names of the site, and linkIssues posts the link", async () => {
+  const calls: Call[] = [];
+  const types = createJiraClient(CONFIG, { fetch: stubFetch(200, { issueLinkTypes: [{ id: "1", name: "Blocks" }, { id: "2", name: "Relates" }] }, calls), timeoutMs: 1000 });
+  assert.deepEqual(await types.linkTypes(), ["Blocks", "Relates"]);
+  assert.equal(calls[0].url, "https://example.atlassian.net/rest/api/3/issueLinkType");
+  assert.equal(calls[0].init.method, "GET");
+
+  const linked: Call[] = [];
+  const link = createJiraClient(CONFIG, { fetch: stubFetch(201, "", linked), timeoutMs: 1000 });
+  await link.linkIssues({ type: "Relates", inwardKey: "SDS-1", outwardKey: "SDS-2" });
+  assert.equal(linked[0].url, "https://example.atlassian.net/rest/api/3/issueLink");
+  assert.deepEqual(JSON.parse(linked[0].init.body as string), { type: { name: "Relates" }, inwardIssue: { key: "SDS-1" }, outwardIssue: { key: "SDS-2" } });
 });

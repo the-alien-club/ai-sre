@@ -430,7 +430,7 @@ const SKUPPER_OPTIONS: RundeckJobOption[] = [
   { name: "incident", enforced: false, values: [] },
 ];
 const EXECUTION_URL = "http://10.66.0.1:30440/project/sentinel/execution/show/42";
-const FILED: TicketOutcome = { status: "filed", issueKey: "SDS-1234", url: "https://example.atlassian.net/browse/SDS-1234", created: true, warning: undefined };
+const FILED: TicketOutcome = { status: "filed", issueKey: "SDS-1234", url: "https://example.atlassian.net/browse/SDS-1234", created: true, regressionOf: undefined, warning: undefined };
 const MINUTE = 60 * 1000;
 
 function alongside(overrides: { status?: string; labels?: Record<string, string>; startsAt?: string; fingerprint?: string } = {}): IncomingAlert {

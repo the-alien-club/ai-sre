@@ -683,7 +683,7 @@ test("a held alert whose push fails after the hold releases its key, so the next
 
 // -- SDS issue at creation, and the fix alongside it ---------------------------------
 
-const FILED: TicketOutcome = { status: "filed", issueKey: "SDS-1234", url: "https://example.atlassian.net/browse/SDS-1234", created: true, warning: undefined };
+const FILED: TicketOutcome = { status: "filed", issueKey: "SDS-1234", url: "https://example.atlassian.net/browse/SDS-1234", created: true, regressionOf: undefined, warning: undefined };
 const HOP_DOWN = {
   labels: { alertname: "Hop down: skupper_link", severity: "ticket", sentinel_class: "hop", hop: "skupper_link", environment: "dev" },
 };
@@ -772,19 +772,22 @@ const HOP_KINDS: TicketKinds = new Set([JSON.stringify(["hop", "ticket"])]);
 interface CountingJira extends JiraClient {
   created: string[][];
   labelled: Map<string, string>;
+  comments: string[];
 }
 
 /** A Jira that finds an issue by its labels, as the real one does. */
 function countingJira(): CountingJira {
   const labelled = new Map<string, string>();
   const created: string[][] = [];
+  const comments: string[] = [];
   return {
     created,
     labelled,
+    comments,
     async search(jql) {
       const label = /labels = "([^"]+)"/.exec(jql)?.[1] ?? "";
       const key = labelled.get(label);
-      return key === undefined ? [] : [{ key, summary: "s" }];
+      return key === undefined ? [] : [{ key, summary: "s", done: false }];
     },
     async getIssue(key) {
       return { key, done: false };
@@ -795,7 +798,13 @@ function countingJira(): CountingJira {
       for (const label of issue.labels) labelled.set(label, key);
       return key;
     },
-    async addComment() {},
+    async linkTypes() {
+      return ["Relates"];
+    },
+    async linkIssues() {},
+    async addComment(key) {
+      comments.push(key);
+    },
     browseUrl: (key) => `https://example.atlassian.net/browse/${key}`,
   };
 }
@@ -824,6 +833,7 @@ test("two alerts of one group delivered first by different Alertmanagers share o
   await h.deliver(groupPayload([second], "am-r"));
 
   assert.equal(jira.created.length, 1, "the group's issue is found by its label, not filed again");
+  assert.deepEqual(jira.comments, ["SDS-100"], "and the second alert is recorded on it as a comment");
   assert.deepEqual(h.pushedTickets.map((t) => (t?.status === "filed" ? t.issueKey : undefined)), ["SDS-100", "SDS-100"]);
 });
 

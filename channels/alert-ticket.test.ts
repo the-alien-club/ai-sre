@@ -46,31 +46,55 @@ interface FakeJira extends JiraClient {
   created: NewJiraIssue[];
   /** The issue keys read directly, which is strongly consistent where the search is not. */
   gets: string[];
+  comments: Array<{ key: string; text: string }>;
+  links: Array<{ type: string; inwardKey: string; outwardKey: string }>;
+  /** Every call made, by name: the client has no way to transition or reopen, and none may be added. */
+  calls: string[];
 }
 
 function fakeJira(
-  behaviour: { open?: JiraIssueRef[]; search?: () => Promise<JiraIssueRef[]>; create?: () => Promise<string>; get?: (key: string) => Promise<{ key: string; done: boolean }> } = {}
+  behaviour: { open?: JiraIssueRef[]; search?: () => Promise<JiraIssueRef[]>; create?: () => Promise<string>; get?: (key: string) => Promise<{ key: string; done: boolean }>; linkTypes?: string[] } = {}
 ): FakeJira {
   const searches: string[] = [];
   const created: NewJiraIssue[] = [];
   const gets: string[] = [];
+  const comments: Array<{ key: string; text: string }> = [];
+  const links: Array<{ type: string; inwardKey: string; outwardKey: string }> = [];
+  const calls: string[] = [];
   return {
+    links,
+    async linkTypes() {
+      calls.push("linkTypes");
+      return behaviour.linkTypes ?? ["Blocks", "Relates"];
+    },
+    async linkIssues(link) {
+      calls.push("linkIssues");
+      links.push(link);
+    },
     searches,
     created,
     gets,
+    comments,
+    calls,
     async getIssue(key) {
+      calls.push("getIssue");
       gets.push(key);
       return behaviour.get ? behaviour.get(key) : { key, done: false };
     },
     async search(jql) {
+      calls.push("search");
       searches.push(jql);
       return behaviour.search ? behaviour.search() : (behaviour.open ?? []);
     },
     async createIssue(issue) {
+      calls.push("createIssue");
       created.push(issue);
       return behaviour.create ? behaviour.create() : "SDS-1234";
     },
-    async addComment() {},
+    async addComment(key, body) {
+      calls.push("addComment");
+      comments.push({ key, text: JSON.stringify(body) });
+    },
     browseUrl: (key) => `https://example.atlassian.net/browse/${key}`,
   };
 }
@@ -112,12 +136,14 @@ test("a ticket-kind group with no open issue gets one, labelled by group hash an
   assert.deepEqual(issue.labels, [groupLabel(IDENTITY), "t:alien-hosted-1771536058706", "h:skupper_link", "env:dev"]);
   assert.match(issue.summary, /^Hop down: skupper_link \(alien-hosted-1771536058706, skupper_link\) \[dev\]$/);
   assert.equal(jira.searches.length, 1);
-  assert.match(jira.searches[0], new RegExp(`labels = "${groupLabel(IDENTITY).replace(/[{}]/g, "\\$&")}" AND statusCategory != Done`));
+  assert.match(jira.searches[0], new RegExp(`labels = "${groupLabel(IDENTITY).replace(/[{}]/g, "\\$&")}"`));
+  assert.match(jira.searches[0], /ORDER BY created DESC$/, "the latest issue of the group, whatever its status");
+  assert.doesNotMatch(jira.searches[0], /statusCategory/);
   assert.equal(records.get(IDENTITY)?.issueKey, "SDS-1234");
 });
 
 test("an open issue with the group's label is reused, not duplicated", async () => {
-  const jira = fakeJira({ open: [{ key: "SDS-1000", summary: "made by AM-R" }] });
+  const jira = fakeJira({ open: [{ key: "SDS-1000", summary: "made by AM-R", done: false }] });
   const { ticketer: t, records } = ticketer(jira);
 
   const outcome = filed(await t.ticketFor(GROUP, [alert()]));
@@ -200,7 +226,7 @@ test("the record survives a restart: Jira down afterwards, the recorded issue is
 
   assert.equal(outcome.issueKey, "SDS-1234");
   assert.equal(outcome.created, false);
-  assert.match(outcome.warning ?? "", /could not be asked whether SDS-1234 is still open.*HTTP 503/);
+  assert.match(outcome.warning ?? "", /could not be asked about SDS-1234.*HTTP 503/);
   assert.equal(down.created.length, 0);
   assert.match(logs.join("\n"), /WARNING: group ALERT/);
 });
@@ -321,25 +347,160 @@ test("a recorded issue is read by key, so a search that has not indexed it yet c
   assert.equal(records.size, 1);
 });
 
-test("a recorded issue that was closed is replaced: the label finds an open one or a new one is filed", async () => {
-  const jira = fakeJira({ get: async (key) => ({ key, done: true }) });
+// -- One issue while open; a closed one is a regression, not reopened ------------------------------------
+
+const ALLOWED = ["getIssue", "search", "createIssue", "addComment", "linkTypes", "linkIssues"];
+/** The client has no transition call; this keeps it that way for the fake and for the code under test. */
+function transitionsNothing(jira: FakeJira) {
+  assert.deepEqual([...new Set(jira.calls)].filter((call) => !ALLOWED.includes(call)), []);
+}
+
+test("the first occurrence creates the issue, with no comment, no regression label and no link", async () => {
+  const jira = fakeJira();
   const { ticketer: t } = ticketer(jira);
 
-  await t.ticketFor(GROUP, [alert()]);
-  const again = filed(await t.ticketFor(GROUP, [alert()]));
+  const outcome = filed(await t.ticketFor(GROUP, [alert()]));
 
-  assert.equal(jira.created.length, 2);
-  assert.equal(again.created, true);
+  assert.deepEqual([outcome.created, outcome.regressionOf], [true, undefined]);
+  assert.equal(jira.created.length, 1);
+  assert.deepEqual([jira.comments, jira.links], [[], []]);
+  assert.ok(!jira.created[0].labels.includes("regression"));
+  transitionsNothing(jira);
 });
 
-test("a recorded issue that no longer exists (404) is replaced the same way", async () => {
-  const jira = fakeJira({ get: () => Promise.reject(new JiraError("get issue", 404, "Issue does not exist")) });
-  const { ticketer: t } = ticketer(jira);
-
-  await t.ticketFor(GROUP, [alert()]);
+test("a repeat while the issue is open comments on it, with the time and the alerts, and creates and links nothing", async () => {
+  const jira = fakeJira();
+  const { ticketer: t, records } = ticketer(jira);
   await t.ticketFor(GROUP, [alert()]);
 
+  const again = filed(await t.ticketFor(GROUP, [alert({}, { fingerprint: "bbbbbbbbbbbbbbbb", startsAt: "2026-11-30T08:00:00Z" })]));
+
+  assert.deepEqual([again.issueKey, again.created, again.regressionOf], ["SDS-1234", false, undefined]);
+  assert.equal(jira.created.length, 1);
+  assert.equal(jira.links.length, 0);
+  assert.equal(jira.comments.length, 1);
+  assert.equal(jira.comments[0].key, "SDS-1234");
+  assert.match(jira.comments[0].text, /2026-11-30T08:00:00Z/);
+  assert.match(jira.comments[0].text, /Hop down: skupper_link/);
+  assert.match(jira.comments[0].text, /bbbbbbbbbbbbbbbb/);
+  assert.equal(records.get(IDENTITY)?.issueKey, "SDS-1234");
+  transitionsNothing(jira);
+});
+
+/** A Jira whose issues have statuses, so closing one and filing the next can be played out. */
+function lifecycleJira() {
+  let next = 1;
+  const done = new Set<string>();
+  const jira = fakeJira({
+    get: async (key) => ({ key, done: done.has(key) }),
+    create: async () => `SDS-${next++}`,
+  });
+  return { jira, close: (key: string) => done.add(key) };
+}
+
+test("a repeat after the issue was closed files a NEW issue labelled regression, linked to the old one, and transitions nothing", async () => {
+  const { jira, close } = lifecycleJira();
+  const { ticketer: t, records } = ticketer(jira);
+  await t.ticketFor(GROUP, [alert()]);
+  close("SDS-1");
+
+  const again = filed(await t.ticketFor(GROUP, [alert({}, { startsAt: "2026-11-30T08:00:00Z" })]));
+
+  assert.deepEqual([again.issueKey, again.created, again.regressionOf], ["SDS-2", true, "SDS-1"]);
   assert.equal(jira.created.length, 2);
+  const regression = jira.created[1];
+  assert.ok(regression.labels.includes("regression"));
+  assert.ok(regression.labels.includes(groupLabel(IDENTITY)), "it carries the group's label, so it is the latest by that label");
+  assert.match(JSON.stringify(regression.description), /regression of SDS-1/);
+  assert.deepEqual(jira.links, [{ type: "Relates", inwardKey: "SDS-1", outwardKey: "SDS-2" }]);
+  assert.deepEqual(jira.comments, [], "the closed issue is not commented either");
+  assert.equal(records.get(IDENTITY)?.issueKey, "SDS-2", "the record moves to the regression issue");
+  transitionsNothing(jira);
+});
+
+test("a repeat after that, while the regression issue is open, comments on the regression issue", async () => {
+  const { jira, close } = lifecycleJira();
+  const { ticketer: t } = ticketer(jira);
+  await t.ticketFor(GROUP, [alert()]);
+  close("SDS-1");
+  await t.ticketFor(GROUP, [alert({}, { startsAt: "2026-11-30T08:00:00Z" })]);
+
+  const third = filed(await t.ticketFor(GROUP, [alert({}, { startsAt: "2026-11-30T09:00:00Z" })]));
+
+  assert.deepEqual([third.issueKey, third.created, third.regressionOf], ["SDS-2", false, undefined]);
+  assert.equal(jira.created.length, 2);
+  assert.equal(jira.links.length, 1);
+  assert.deepEqual(jira.comments.map((c) => c.key), ["SDS-2"]);
+  transitionsNothing(jira);
+});
+
+test("without a record the LATEST issue of the label decides: open comments, closed is a regression", async () => {
+  const openLatest = fakeJira({ open: [{ key: "SDS-900", summary: "s", done: false }] });
+  const a = ticketer(openLatest);
+  const commented = filed(await a.ticketer.ticketFor(GROUP, [alert()]));
+  assert.deepEqual([commented.issueKey, commented.created], ["SDS-900", false]);
+  assert.match(openLatest.searches[0], /ORDER BY created DESC$/);
+  assert.equal(openLatest.created.length, 0);
+
+  const closedLatest = fakeJira({ open: [{ key: "SDS-901", summary: "s", done: true }] });
+  const b = ticketer(closedLatest);
+  const regression = filed(await b.ticketer.ticketFor(GROUP, [alert()]));
+  assert.deepEqual([regression.created, regression.regressionOf], [true, "SDS-901"]);
+  assert.deepEqual(closedLatest.links, [{ type: "Relates", inwardKey: "SDS-901", outwardKey: "SDS-1234" }]);
+  assert.equal(b.records.get(IDENTITY)?.issueKey, "SDS-1234");
+});
+
+test("a recorded issue that was deleted (404) falls to the label, and creates a plain issue only if nothing carries it", async () => {
+  const gone = () => Promise.reject(new JiraError("get issue", 404, "Issue does not exist"));
+  const other = fakeJira({ get: gone, open: [{ key: "SDS-901", summary: "s", done: false }] });
+  const a = ticketer(other);
+  a.records.set(IDENTITY, { identity: IDENTITY, label: groupLabel(IDENTITY), issueKey: "SDS-1", recordedAt: 0 });
+  assert.equal(filed(await a.ticketer.ticketFor(GROUP, [alert()])).issueKey, "SDS-901");
+  assert.equal(other.created.length, 0);
+
+  const nothing = fakeJira({ get: gone });
+  const b = ticketer(nothing);
+  b.records.set(IDENTITY, { identity: IDENTITY, label: groupLabel(IDENTITY), issueKey: "SDS-1", recordedAt: 0 });
+  const created = filed(await b.ticketer.ticketFor(GROUP, [alert()]));
+  assert.deepEqual([created.created, created.regressionOf], [true, undefined]);
+  assert.equal(nothing.links.length, 0);
+});
+
+test("a regression is still filed when the link cannot be made, with a warning, and the old issue is untouched", async () => {
+  const noRelates = lifecycleJira();
+  noRelates.jira.linkTypes = async () => ["Blocks"];
+  const a = ticketer(noRelates.jira);
+  await a.ticketer.ticketFor(GROUP, [alert()]);
+  noRelates.close("SDS-1");
+  const missing = filed(await a.ticketer.ticketFor(GROUP, [alert()]));
+  assert.match(missing.warning ?? "", /no "Relates" issue link type.*SDS-2 is not linked to SDS-1/);
+
+  const failing = lifecycleJira();
+  failing.jira.linkIssues = async () => {
+    throw new JiraError("link issues", 500, "boom");
+  };
+  const b = ticketer(failing.jira);
+  await b.ticketer.ticketFor(GROUP, [alert()]);
+  failing.close("SDS-1");
+  const failed = filed(await b.ticketer.ticketFor(GROUP, [alert()]));
+  assert.equal(failed.regressionOf, "SDS-1");
+  assert.match(failed.warning ?? "", /could not link SDS-2 to SDS-1.*HTTP 500/);
+  transitionsNothing(failing.jira);
+});
+
+test("a repeat whose comment cannot be posted still reaches the session with the issue and a warning", async () => {
+  const jira = fakeJira();
+  jira.addComment = async () => {
+    throw new JiraError("add comment", 503, "unavailable");
+  };
+  const { ticketer: t, logs } = ticketer(jira);
+  await t.ticketFor(GROUP, [alert()]);
+
+  const again = filed(await t.ticketFor(GROUP, [alert({}, { startsAt: "2026-11-30T08:00:00Z" })]));
+
+  assert.equal(again.issueKey, "SDS-1234");
+  assert.match(again.warning ?? "", /could not comment on SDS-1234.*HTTP 503/);
+  assert.match(logs.join("\n"), /WARNING/);
 });
 
 test("a recorded issue is kept, with a warning, when Jira cannot be read for it", async () => {
@@ -350,7 +511,7 @@ test("a recorded issue is kept, with a warning, when Jira cannot be read for it"
   const again = filed(await t.ticketFor(GROUP, [alert()]));
 
   assert.equal(again.issueKey, "SDS-1234");
-  assert.match(again.warning ?? "", /could not be asked whether SDS-1234 is still open.*HTTP 503/);
+  assert.match(again.warning ?? "", /could not be asked about SDS-1234.*HTTP 503/);
   assert.equal(jira.created.length, 1);
 });
 
