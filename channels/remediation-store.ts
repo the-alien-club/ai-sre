@@ -33,6 +33,11 @@ export interface RemediationRecord {
   executionId: number | undefined;
   executionUrl: string | undefined;
   detail: string | undefined; // why it was refused or failed
+  // Set only for a fix that runs alongside a ticket (sentinel_fix="alongside"):
+  incident?: string; // the SDS issue the outcome is commented on
+  pollUntil?: number; // when the agent stops following the execution
+  report?: string; // the comment text, once the outcome is known
+  reported?: boolean; // the comment is on the issue
 }
 
 export interface RemediationStoreOptions {
@@ -56,7 +61,7 @@ const DEFAULT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
 const OUTCOMES: readonly RemediationOutcome[] = ["claimed", "started", "refused", "failed"];
 
-function isOptional(value: unknown, type: "string" | "number"): boolean {
+function isOptional(value: unknown, type: "string" | "number" | "boolean"): boolean {
   return value === undefined || typeof value === type;
 }
 
@@ -74,7 +79,11 @@ function isRemediationRecord(value: unknown): value is RemediationRecord {
     OUTCOMES.includes(candidate.outcome as RemediationOutcome) &&
     isOptional(candidate.executionId, "number") &&
     isOptional(candidate.executionUrl, "string") &&
-    isOptional(candidate.detail, "string")
+    isOptional(candidate.detail, "string") &&
+    isOptional(candidate.incident, "string") &&
+    isOptional(candidate.pollUntil, "number") &&
+    isOptional(candidate.report, "string") &&
+    isOptional(candidate.reported, "boolean")
   );
 }
 
@@ -135,6 +144,11 @@ export function createRemediationStore(options: RemediationStoreOptions): Remedi
           executionId: entry.executionId,
           executionUrl: entry.executionUrl,
           detail: entry.detail,
+          // Only the fields a fix alongside sets: a stage-1 record keeps its stage-1 shape
+          ...(entry.incident === undefined ? {} : { incident: entry.incident }),
+          ...(entry.pollUntil === undefined ? {} : { pollUntil: entry.pollUntil }),
+          ...(entry.report === undefined ? {} : { report: entry.report }),
+          ...(entry.reported === undefined ? {} : { reported: entry.reported }),
         });
       }
 

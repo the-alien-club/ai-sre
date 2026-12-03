@@ -7,7 +7,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createRundeckClient, readRundeckConfig, RundeckError, type FetchLike } from "./rundeck-client.js";
+import { createRundeckClient, jobTimeoutMs, parseRundeckTimeout, readRundeckConfig, RundeckError, type FetchLike } from "./rundeck-client.js";
 import { OperationTimeoutError } from "./with-timeout.js";
 
 const CONFIG = { baseUrl: "http://10.66.0.1:30440", apiToken: "agent-token" };
@@ -78,24 +78,90 @@ test("findJob refuses anything but exactly one exact match", async () => {
   }
 });
 
-test("jobOptions reads the declared options from the job definition", async () => {
+test("jobDefinition reads the declared options, the timeout and the step names", async () => {
   const calls: Call[] = [];
   const definition = [
     {
       id: JOB_ID,
+      timeout: "30m",
       options: [
         { name: "target", enforced: true, required: true, values: ["platform-prod/signoz/signoz-k8s-infra-otel-agent"] },
         { name: "fingerprint", required: true, regex: "^[A-Za-z0-9._:-]{1,128}$" },
       ],
+      sequence: { commands: [{ description: "1. preconditions", exec: "x" }, { description: "2. breaker", exec: "y" }, { exec: "z" }] },
     },
   ];
   const rundeck = createRundeckClient(CONFIG, { fetch: stubFetch(200, definition, calls), timeoutMs: 1000 });
 
-  assert.deepEqual(await rundeck.jobOptions(JOB_ID), [
-    { name: "target", enforced: true, values: ["platform-prod/signoz/signoz-k8s-infra-otel-agent"] },
-    { name: "fingerprint", enforced: false, values: [] },
-  ]);
+  assert.deepEqual(await rundeck.jobDefinition(JOB_ID), {
+    options: [
+      { name: "target", enforced: true, values: ["platform-prod/signoz/signoz-k8s-infra-otel-agent"] },
+      { name: "fingerprint", enforced: false, values: [] },
+    ],
+    timeout: "30m",
+    steps: ["1. preconditions", "2. breaker", ""],
+  });
   assert.equal(calls[0].url, `http://10.66.0.1:30440/api/60/job/${JOB_ID}?format=json`);
+});
+
+test("the definition carries the timeout as written, so an unreadable one does not fail reading the job", async () => {
+  const none = createRundeckClient(CONFIG, { fetch: stubFetch(200, [{ id: JOB_ID }]), timeoutMs: 1000 });
+  assert.equal((await none.jobDefinition(JOB_ID)).timeout, undefined);
+
+  const odd = createRundeckClient(CONFIG, { fetch: stubFetch(200, [{ id: JOB_ID, timeout: "1h 30m" }]), timeoutMs: 1000 });
+  assert.equal((await odd.jobDefinition(JOB_ID)).timeout, "1h 30m");
+});
+
+test("jobTimeoutMs reads a declared timeout, treats none and 0 as no timeout, and refuses what it cannot read", () => {
+  assert.equal(jobTimeoutMs("30m"), 1_800_000);
+  assert.equal(jobTimeoutMs(undefined), undefined);
+  assert.equal(jobTimeoutMs(""), undefined);
+  assert.equal(jobTimeoutMs("0"), undefined);
+  assert.equal(jobTimeoutMs(0), undefined);
+  assert.throws(() => jobTimeoutMs("1h 30m"), /cannot read the job timeout/);
+  assert.throws(() => jobTimeoutMs("${option.t}"), /cannot read the job timeout/);
+});
+
+test("job timeouts parse as Rundeck writes them", () => {
+  assert.equal(parseRundeckTimeout("30m"), 1_800_000);
+  assert.equal(parseRundeckTimeout("1h30m"), 5_400_000);
+  assert.equal(parseRundeckTimeout("1d"), 86_400_000);
+  assert.equal(parseRundeckTimeout("90s"), 90_000);
+  assert.equal(parseRundeckTimeout("120"), 120_000);
+  assert.equal(parseRundeckTimeout(45), 45_000);
+  assert.throws(() => parseRundeckTimeout("soon"), /cannot read the job timeout/);
+  assert.throws(() => parseRundeckTimeout(""), /cannot read the job timeout/);
+});
+
+test("execution reads the status of one run", async () => {
+  const calls: Call[] = [];
+  const rundeck = createRundeckClient(CONFIG, { fetch: stubFetch(200, { id: 42, status: "failed", permalink: "x" }, calls), timeoutMs: 1000 });
+
+  assert.deepEqual(await rundeck.execution(42), { status: "failed" });
+  assert.equal(calls[0].url, "http://10.66.0.1:30440/api/60/execution/42");
+  assert.equal(calls[0].init.method, "GET");
+});
+
+test("failedStep names the first failed step and returns its last log lines", async () => {
+  const calls: Call[] = [];
+  const answers = [
+    { executionState: "FAILED", steps: [{ stepctx: "1", executionState: "SUCCEEDED" }, { stepctx: "2", executionState: "FAILED" }, { stepctx: "3", executionState: "NOT_STARTED" }] },
+    { entries: [{ log: "checking" }, { log: "fleet breaker: 6 action runs in the last hour (limit 6)" }] },
+  ];
+  const fetching: FetchLike = async (url, init) => {
+    calls.push({ url, init });
+    return new Response(JSON.stringify(answers[calls.length - 1]), { status: 200 });
+  };
+  const rundeck = createRundeckClient(CONFIG, { fetch: fetching, timeoutMs: 1000 });
+
+  assert.deepEqual(await rundeck.failedStep(42), { number: 2, output: ["checking", "fleet breaker: 6 action runs in the last hour (limit 6)"] });
+  assert.equal(calls[0].url, "http://10.66.0.1:30440/api/60/execution/42/state");
+  assert.equal(calls[1].url, "http://10.66.0.1:30440/api/60/execution/42/output/step/2?format=json&lastlines=5");
+});
+
+test("failedStep is undefined when no step failed", async () => {
+  const rundeck = createRundeckClient(CONFIG, { fetch: stubFetch(200, { steps: [{ stepctx: "1", executionState: "SUCCEEDED" }] }), timeoutMs: 1000 });
+  assert.equal(await rundeck.failedStep(42), undefined);
 });
 
 test("runJob posts exactly the given options and returns the execution", async () => {

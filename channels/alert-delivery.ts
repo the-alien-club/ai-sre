@@ -10,7 +10,10 @@
 //   3. B3 flap hold: a firing legacy alert (no sentinel_class label) waits 10 min; sentinel
 //      alerts never wait; the held alerts of one notification are released together by
 //      releaseHeldAlerts, after the hold, through step 4;
-//   4. B4 collapse: whatever is left of the notification is ONE push to the session.
+//   4. B4 collapse: whatever is left of the notification is ONE push to the session. Before it,
+//      a firing alert of a ticket kind gets its SDS issue filed (alert-ticket.ts) and the issue
+//      goes to the session with it; a firing alert asking sentinel_fix="alongside" has its fix
+//      started with that issue key (sentinel-remediation.ts).
 // Each alert takes exactly one path:
 // - sentinel's remediable alerts go to the remediator (sentinel-remediation.ts), which has its
 //   own per-episode dedupe and never reaches the session;
@@ -29,8 +32,9 @@
 
 import { dedupeKey, type AlertDedupe } from "./alert-dedupe.js";
 import { FLAP_HOLD_MS, isHoldable, type FlapHold } from "./alert-hold.js";
+import type { AlertTicketer, TicketOutcome } from "./alert-ticket.js";
 import type { LiveThread, ResolvedReplier } from "./resolved-reply.js";
-import { isRemediable } from "./sentinel-remediation.js";
+import { isFixAlongside, isRemediable } from "./sentinel-remediation.js";
 
 // -- Types for Alertmanager-compatible webhook payload ------------------------
 
@@ -69,9 +73,13 @@ export interface AlertDeliveryDeps {
    * Pushes the alerts of one notification to the session as ONE message. Bounded by the caller;
    * rejects when the push failed, in which case none of them is taken as delivered.
    */
-  push: (alerts: AlertmanagerAlert[], groupStatus: AlertmanagerPayload["status"]) => Promise<void>;
+  push: (alerts: AlertmanagerAlert[], groupStatus: AlertmanagerPayload["status"], ticket?: TicketOutcome) => Promise<void>;
   /** Hands one remediable alert to the remediator. Must not throw; the work is not awaited. */
   remediate: (alert: AlertmanagerAlert) => void;
+  /** Files the SDS issue of the group a ticket-kind alert belongs to. Never rejects. */
+  ticketer: AlertTicketer;
+  /** Hands one fix-alongside alert, with what the ticketer returned, to the remediator. Must not throw; not awaited. */
+  fixAlongside: (alert: AlertmanagerAlert, ticket: TicketOutcome | undefined) => void;
   log?: (line: string) => void;
 }
 
@@ -129,13 +137,15 @@ interface PushedAlert {
 async function pushGroup(
   accepted: PushedAlert[],
   groupStatus: AlertmanagerPayload["status"],
-  deps: Pick<AlertDeliveryDeps, "dedupe" | "push"> & { log: (line: string) => void }
+  deps: Pick<AlertDeliveryDeps, "dedupe" | "push"> & { log: (line: string) => void },
+  ticket?: TicketOutcome
 ): Promise<{ failed: number }> {
   if (accepted.length === 0) return { failed: 0 };
   try {
     await deps.push(
       accepted.map(({ alert }) => alert),
-      groupStatus
+      groupStatus,
+      ticket
     );
   } catch (err) {
     for (const { alert, status, key } of accepted) {
@@ -149,7 +159,7 @@ async function pushGroup(
 }
 
 export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDeliveryDeps): Promise<AlertDeliveryResult> {
-  const { dedupe, flapHold, resolvedReplier, push, remediate, log = (line: string) => console.error(line) } = deps;
+  const { dedupe, flapHold, resolvedReplier, push, remediate, ticketer, fixAlongside, log = (line: string) => console.error(line) } = deps;
 
   // Remediable alerts are handled in code and never reach the session. The Rundeck calls are
   // not awaited: Alertmanager needs no more than receipt, and a retry it made on a slow answer
@@ -164,13 +174,19 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
   const toHold: Accepted[] = [];
   const resolves: Accepted[] = [];
   let duplicates = 0;
+  // Firing duplicates of a sentinel alert: the session has the alert already, but its group may have
+  // no issue (the filing failed when it first came), and the fix waits for one
+  const refile: AlertmanagerAlert[] = [];
   for (const alert of payload.alerts) {
     if (remediable.has(alert)) continue;
     const status = alert.status ?? payload.status;
-    const verdict = dedupe.claim({ fingerprint: alert.fingerprint, status, startsAt: alert.startsAt });
+    // A firing sentinel alert waits on Jira before its push; its claim reaches the disk after it
+    const filesIssue = status === "firing" && Boolean(alert.labels?.sentinel_class);
+    const verdict = dedupe.claim({ fingerprint: alert.fingerprint, status, startsAt: alert.startsAt }, { deferPersist: filesIssue });
     if (verdict.kind === "duplicate") {
       duplicates++;
       log(`[signoz-webhook] dropped duplicate alert ${describeAlert(alert, status)}: first accepted ${seconds(verdict.ageMs)} ago`);
+      if (status === "firing" && alert.labels?.sentinel_class) refile.push(alert);
       continue;
     }
     const accepted: Accepted = { alert, status, key: verdict.kind === "first" ? verdict.key : undefined };
@@ -234,7 +250,32 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
     toPush.push(accepted);
   });
 
-  const { failed } = await pushGroup(toPush, payload.status, { dedupe, push, log });
+  // The issue is filed before the push, so the session is told its key (or that filing failed), and
+  // before the fix, which runs only with a key. A copy of the group dropped above never gets here.
+  const firing = toPush.filter(({ status }) => status === "firing").map(({ alert }) => alert);
+  const ticket = firing.length > 0 ? await ticketer.ticketFor({ groupLabels: payload.groupLabels }, firing) : undefined;
+  if (ticket?.status === "failed") log(`[signoz-webhook] ERROR: no SDS issue for this notification, the agent is told: ${ticket.reason}`);
+  for (const alert of firing) {
+    if (isFixAlongside(alert)) fixAlongside(alert, ticket);
+  }
+
+  const { failed } = await pushGroup(toPush, payload.status, { dedupe, push, log }, ticket);
+  dedupe.flush();
+
+  // A re-send is the only retry a failed filing gets: the group's issue is filed now if it still has
+  // none, and the fix starts with it (the remediator's own record stops a second run). Skipped when
+  // this notification just tried the group.
+  if (refile.length > 0 && ticket === undefined) {
+    const late = await ticketer.ticketFor({ groupLabels: payload.groupLabels }, refile, { onlyIfUnrecorded: true });
+    if (late?.status === "filed") {
+      log(`[signoz-webhook] filed ${late.issueKey} for a re-sent alert whose group had no issue`);
+      for (const alert of refile) {
+        if (isFixAlongside(alert)) fixAlongside(alert, late);
+      }
+    } else if (late?.status === "failed") {
+      log(`[signoz-webhook] ERROR: a re-sent alert's group still has no SDS issue: ${late.reason}`);
+    }
+  }
 
   return {
     httpStatus: failed > 0 ? 207 : 200,

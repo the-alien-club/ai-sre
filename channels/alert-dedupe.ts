@@ -43,8 +43,15 @@ export type DedupeVerdict =
   | { kind: "unkeyed"; reason: string };
 
 export interface AlertDedupe {
-  /** Classifies one delivery, and records it when it is the first of its key. */
-  claim(alert: AlertIdentity): DedupeVerdict;
+  /**
+   * Classifies one delivery, and records it when it is the first of its key. The record is held in
+   * memory at once (a concurrent copy is still a duplicate) and written to disk at once too, unless
+   * `deferPersist` is set: then it is written by `flush()`, so a process that dies before the alert
+   * was delivered leaves no key behind and the Alertmanager's retry is not taken for a copy.
+   */
+  claim(alert: AlertIdentity, options?: { deferPersist?: boolean }): DedupeVerdict;
+  /** Writes the keys claimed with `deferPersist` to disk. */
+  flush(): void;
   /** Forgets a key whose push failed, so the other Alertmanager's copy is not dropped. */
   release(key: string): void;
   /** The number of keys currently held. */
@@ -149,8 +156,10 @@ export function createAlertDedupe(options: AlertDedupeOptions = {}): AlertDedupe
 
   restore();
 
+  let unwritten = false;
+
   return {
-    claim(alert) {
+    claim(alert, claimOptions = {}) {
       const at = now();
       const pruned = prune(at);
 
@@ -173,8 +182,15 @@ export function createAlertDedupe(options: AlertDedupeOptions = {}): AlertDedupe
         accepted.delete(oldest.value);
       }
       accepted.set(key, at);
-      persist();
+      if (claimOptions.deferPersist) unwritten = true;
+      else persist();
       return { kind: "first", key };
+    },
+
+    flush() {
+      if (!unwritten) return;
+      unwritten = false;
+      persist();
     },
 
     release(key) {

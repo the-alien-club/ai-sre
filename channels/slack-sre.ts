@@ -66,6 +66,7 @@ import { createKedbLoop, type KedbLoop, type ToolOutcome } from "./kedb-loop.js"
 import { createProposalStore } from "./proposal-store.js";
 import { parseApprovers } from "./kedb-approvers.js";
 import { createIncidentLookup } from "./incident-lookup.js";
+import { DEFAULT_SENTINEL_DIR } from "./alert-ticket.js";
 import { createOperatorWait } from "./operator-wait.js";
 
 // -- Configuration (env vars) -------------------------------------------------
@@ -440,7 +441,7 @@ const operatorWait = createOperatorWait({
 // The sre-kedb checkout the loop commits to; the same one signoz-webhook reads.
 const KEDB_DIR = process.env.SRE_KEDB_DIR ?? DEFAULT_KEDB_DIR;
 // Read-only sentinel clone: an entry's auto_fix must name an action and target it allows.
-const SENTINEL_DIR = process.env.SRE_SENTINEL_DIR ?? "/home/sre-agent/repos/sentinel";
+const SENTINEL_DIR = process.env.SRE_SENTINEL_DIR ?? DEFAULT_SENTINEL_DIR;
 const KEDB_WEB_URL = "https://gitlab.com/alias3/datastreaming/tooling/sre-kedb";
 const KEDB_GIT_TIMEOUT_MS = 60 * 1000;
 const KEDB_LINT_TIMEOUT_MS = 90 * 1000;

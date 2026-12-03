@@ -1,9 +1,10 @@
-// A minimal Jira Cloud REST v3 client: the three calls the Trivy channel needs.
+// A minimal Jira Cloud REST v3 client: search, create issue and comment.
 //
-// The agent had no Jira path of its own. The only Jira writer on the platform is sentinel's
-// Alertmanager (AM-R) receiver, whose credentials are mounted into that pod and which only
-// files alert groups; it cannot be reused from this VM. So this is a small client over
-// fetch, with the credentials required from the environment and every call bounded.
+// The agent owns Jira for the SDS issues it files: the Trivy channel's one ticket per image, and
+// the signoz channel's one issue per ticket-kind alert group with the outcome of its fix as a
+// comment. Sentinel's Alertmanagers write nothing to Jira (Leo's 10-28 rule), and Rundeck holds no
+// Jira credential. So this is a small client over fetch, with the credentials required from the
+// environment and every call bounded.
 
 import { z } from "zod";
 import { OperationTimeoutError } from "./with-timeout.js";
@@ -24,6 +25,8 @@ export interface AdfDocument {
 export interface JiraIssueRef {
   key: string;
   summary: string;
+  /** The issue's status category is Done. */
+  done: boolean;
 }
 
 export interface NewJiraIssue {
@@ -34,9 +37,21 @@ export interface NewJiraIssue {
   description: AdfDocument;
 }
 
+export interface JiraIssueState {
+  key: string;
+  /** The issue's status category is Done. */
+  done: boolean;
+}
+
 export interface JiraClient {
   search(jql: string, maxResults: number): Promise<JiraIssueRef[]>;
+  /** One issue by key. Unlike the search, it sees an issue created a moment ago. @throws JiraError, status 404 when it does not exist. */
+  getIssue(issueKey: string): Promise<JiraIssueState>;
   createIssue(issue: NewJiraIssue): Promise<string>;
+  /** The names of the issue link types the site defines, such as `Relates`. */
+  linkTypes(): Promise<string[]>;
+  /** Links two issues with a link type from linkTypes(). */
+  linkIssues(link: { type: string; inwardKey: string; outwardKey: string }): Promise<void>;
   addComment(issueKey: string, body: AdfDocument): Promise<void>;
   browseUrl(issueKey: string): string;
 }
@@ -84,16 +99,19 @@ export function readJiraConfig(env: NodeJS.ProcessEnv): JiraConfig {
   return { baseUrl, email: env.JIRA_USER_EMAIL as string, apiToken: env.JIRA_API_TOKEN as string };
 }
 
+const StatusField = z.object({ statusCategory: z.object({ key: z.string() }) });
 const SearchResponse = z.object({
-  issues: z.array(z.object({ key: z.string(), fields: z.object({ summary: z.string() }) })),
+  issues: z.array(z.object({ key: z.string(), fields: z.object({ summary: z.string(), status: StatusField }) })),
 });
 const CreateResponse = z.object({ key: z.string() });
+const LinkTypesResponse = z.object({ issueLinkTypes: z.array(z.object({ name: z.string() })) });
+const IssueResponse = z.object({ key: z.string(), fields: z.object({ status: StatusField }) });
 
 export function createJiraClient(config: JiraConfig, options: JiraClientOptions): JiraClient {
   const { fetch: fetchImpl = globalThis.fetch, timeoutMs } = options;
   const authorization = `Basic ${Buffer.from(`${config.email}:${config.apiToken}`).toString("base64")}`;
 
-  async function call(operation: string, path: string, body: unknown): Promise<unknown> {
+  async function call(operation: string, path: string, body?: unknown): Promise<unknown> {
     // Not AbortSignal.timeout(): its timer is unref'd, so a process with nothing else alive
     // could exit before the bound fires. The deadline covers reading the body too.
     const controller = new AbortController();
@@ -104,9 +122,13 @@ export function createJiraClient(config: JiraConfig, options: JiraClientOptions)
     let text: string;
     try {
       response = await fetchImpl(`${config.baseUrl}${path}`, {
-        method: "POST",
-        headers: { Authorization: authorization, Accept: "application/json", "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        method: body === undefined ? "GET" : "POST",
+        headers: {
+          Authorization: authorization,
+          Accept: "application/json",
+          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
       });
       text = await response.text();
@@ -135,8 +157,14 @@ export function createJiraClient(config: JiraConfig, options: JiraClientOptions)
 
   return {
     async search(jql, maxResults) {
-      const raw = await call("search", "/rest/api/3/search/jql", { jql, maxResults, fields: ["summary"] });
-      return parse("search", SearchResponse, raw).issues.map((i) => ({ key: i.key, summary: i.fields.summary }));
+      const raw = await call("search", "/rest/api/3/search/jql", { jql, maxResults, fields: ["summary", "status"] });
+      return parse("search", SearchResponse, raw).issues.map((i) => ({ key: i.key, summary: i.fields.summary, done: i.fields.status.statusCategory.key === "done" }));
+    },
+
+    async getIssue(issueKey) {
+      const raw = await call("get issue", `/rest/api/3/issue/${encodeURIComponent(issueKey)}?fields=status`);
+      const issue = parse("get issue", IssueResponse, raw);
+      return { key: issue.key, done: issue.fields.status.statusCategory.key === "done" };
     },
 
     async createIssue(issue) {
@@ -150,6 +178,19 @@ export function createJiraClient(config: JiraConfig, options: JiraClientOptions)
         },
       });
       return parse("create issue", CreateResponse, raw).key;
+    },
+
+    async linkTypes() {
+      const raw = await call("list link types", "/rest/api/3/issueLinkType");
+      return parse("list link types", LinkTypesResponse, raw).issueLinkTypes.map((type) => type.name);
+    },
+
+    async linkIssues(link) {
+      await call("link issues", "/rest/api/3/issueLink", {
+        type: { name: link.type },
+        inwardIssue: { key: link.inwardKey },
+        outwardIssue: { key: link.outwardKey },
+      });
     },
 
     async addComment(issueKey, body) {

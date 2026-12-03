@@ -14,6 +14,11 @@ import { createAlertDedupe, DEDUPE_TTL_MS } from "./alert-dedupe.js";
 import type { LiveThread, ResolvedReplier } from "./resolved-reply.js";
 import { createFlapHold, FLAP_HOLD_MS } from "./alert-hold.js";
 import { deliverAlerts, releaseHeldAlerts, type AlertmanagerAlert, type AlertmanagerPayload } from "./alert-delivery.js";
+import { createAlertTicketer, type AlertTicketer, type TicketKinds, type TicketOutcome } from "./alert-ticket.js";
+import type { AlertTicketRecord } from "./alert-ticket-store.js";
+import type { JiraClient } from "./jira-client.js";
+
+const NO_TICKETS: AlertTicketer = { ticketFor: async () => undefined };
 
 const STARTS_AT = "2026-10-28T08:40:00.123456789Z";
 
@@ -50,7 +55,19 @@ function payload(alerts: AlertmanagerAlert[], from: "am-s" | "am-r"): Alertmanag
 /** The live escalation threads the harness knows, by fingerprint. */
 const THREAD: LiveThread = { channel: "C0SRE", threadTs: "1700000000.000100", alertName: "High Error Rate", environment: "prod" };
 
-function harness(options: { failPushes?: number; threads?: Record<string, LiveThread>; failReplies?: number; holdPath?: string; deferStart?: boolean } = {}) {
+function harness(
+  options: {
+    failPushes?: number;
+    threads?: Record<string, LiveThread>;
+    failReplies?: number;
+    holdPath?: string;
+    deferStart?: boolean;
+    /** What the ticketer answers; none by default. */
+    ticket?: TicketOutcome;
+    /** A real ticketer instead of a canned answer. */
+    ticketer?: AlertTicketer;
+  } = {}
+) {
   let clock = Date.parse("2026-10-28T09:00:00Z");
   let failuresLeft = options.failPushes ?? 0;
   let replyFailuresLeft = options.failReplies ?? 0;
@@ -59,6 +76,9 @@ function harness(options: { failPushes?: number; threads?: Record<string, LiveTh
   /** One entry per push to the session: the alerts that message listed. */
   const pushes: AlertmanagerAlert[][] = [];
   const remediated: AlertmanagerAlert[] = [];
+  const ticketAsks: Array<{ groupLabels: Record<string, string> | undefined; alerts: AlertmanagerAlert[] }> = [];
+  const fixes: Array<{ alert: AlertmanagerAlert; ticket: TicketOutcome | undefined }> = [];
+  const pushedTickets: Array<TicketOutcome | undefined> = [];
   const logs: string[] = [];
   const dedupe = createAlertDedupe({ now: () => clock });
   const timers: Array<{ at: number; fn: () => void; cancelled: boolean }> = [];
@@ -88,7 +108,8 @@ function harness(options: { failPushes?: number; threads?: Record<string, LiveTh
     dedupe,
     flapHold,
     resolvedReplier,
-    push: async (sent: AlertmanagerAlert[] | AlertmanagerAlert) => {
+    push: async (sent: AlertmanagerAlert[] | AlertmanagerAlert, _status?: unknown, ticket?: TicketOutcome) => {
+      pushedTickets.push(ticket);
       if (failuresLeft > 0) {
         failuresLeft--;
         throw new Error("agent notification timed out after 10000 ms");
@@ -100,6 +121,22 @@ function harness(options: { failPushes?: number; threads?: Record<string, LiveTh
     remediate: (a: AlertmanagerAlert) => {
       remediated.push(a);
     },
+    ticketer:
+      options.ticketer !== undefined
+        ? options.ticketer
+        : options.ticket === undefined
+        ? NO_TICKETS
+        : {
+            ticketFor: async (group: { groupLabels: Record<string, string> | undefined }, alerts: AlertmanagerAlert[], asked?: { onlyIfUnrecorded?: boolean }) => {
+              // A canned answer stands for a group that has its issue: a retry has nothing to file
+              if (asked?.onlyIfUnrecorded) return undefined;
+              ticketAsks.push({ groupLabels: group.groupLabels, alerts });
+              return options.ticket;
+            },
+          },
+    fixAlongside: (alert: AlertmanagerAlert, ticket: TicketOutcome | undefined) => {
+      fixes.push({ alert, ticket });
+    },
     log: (line: string) => logs.push(line),
   };
   const start = () => flapHold.start((alerts, groupStatus) => releaseHeldAlerts(alerts, groupStatus, deps));
@@ -107,6 +144,9 @@ function harness(options: { failPushes?: number; threads?: Record<string, LiveTh
   return {
     pushed,
     pushes,
+    pushedTickets,
+    ticketAsks,
+    fixes,
     replies,
     remediated,
     logs,
@@ -203,7 +243,7 @@ test("a restart does not re-push: a fresh dedupe on the same file drops the re-s
   const clock = Date.parse("2026-10-28T09:00:00Z");
   const pushedBefore: AlertmanagerAlert[] = [];
   const pushedAfter: AlertmanagerAlert[] = [];
-  const common = { remediate: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
+  const common = { remediate: () => {}, ticketer: NO_TICKETS, fixAlongside: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
 
   await deliverAlerts(payload([alert()], "am-s"), {
     ...common,
@@ -638,4 +678,242 @@ test("a held alert whose push fails after the hold releases its key, so the next
   assert.ok(h.logs.some((line) => line.includes("could not push alert")));
   assert.equal(repeat.counts.duplicates, 0);
   assert.equal(h.flapHold.size(), 1);
+});
+
+
+// -- SDS issue at creation, and the fix alongside it ---------------------------------
+
+const FILED: TicketOutcome = { status: "filed", issueKey: "SDS-1234", url: "https://example.atlassian.net/browse/SDS-1234", created: true, regressionOf: undefined, warning: undefined };
+const HOP_DOWN = {
+  labels: { alertname: "Hop down: skupper_link", severity: "ticket", sentinel_class: "hop", hop: "skupper_link", environment: "dev" },
+};
+const ALONGSIDE_LABELS = {
+  ...HOP_DOWN.labels,
+  sentinel_fix: "alongside",
+  sentinel_action: "restart_skupper_controller",
+  sentinel_target: "platform-dev/infrastructure/skupper-controller",
+};
+
+test("the ticketer is asked once per notification, with the group labels and the firing alerts, before the push", async () => {
+  const h = harness({ ticket: FILED });
+
+  await h.deliver({ ...payload([alert(HOP_DOWN)], "am-s"), groupLabels: { hop: "skupper_link" } });
+
+  assert.equal(h.ticketAsks.length, 1);
+  assert.deepEqual(h.ticketAsks[0].groupLabels, { hop: "skupper_link" });
+  assert.equal(h.ticketAsks[0].alerts.length, 1);
+  assert.deepEqual(h.pushedTickets, [FILED]);
+});
+
+test("a copy of the group dropped as a duplicate never reaches the ticketer", async () => {
+  const h = harness({ ticket: FILED });
+
+  await h.deliver(payload([alert(HOP_DOWN)], "am-s"));
+  await h.deliver(payload([alert(HOP_DOWN)], "am-r"));
+
+  assert.equal(h.ticketAsks.length, 1);
+  assert.equal(h.pushes.length, 1);
+});
+
+test("a resolve is not ticketed", async () => {
+  const h = harness({ ticket: FILED, threads: { a1b2c3d4e5f60718: THREAD } });
+
+  await h.deliver(payload([alert({ ...HOP_DOWN, ...RESOLVED })], "am-s"));
+
+  assert.equal(h.ticketAsks.length, 0);
+});
+
+test("a failed filing is logged, and the alert is still pushed with the failure", async () => {
+  const failed: TicketOutcome = { status: "failed", reason: "Jira search failed with HTTP 503" };
+  const h = harness({ ticket: failed });
+
+  const result = await h.deliver(payload([alert(HOP_DOWN)], "am-s"));
+
+  assert.equal(result.httpStatus, 200);
+  assert.equal(h.pushes.length, 1);
+  assert.deepEqual(h.pushedTickets, [failed]);
+  assert.ok(h.logs.some((line) => line.includes("ERROR: no SDS issue") && line.includes("HTTP 503")));
+});
+
+test("a fix-alongside alert is handed to the fixer with the ticket, and still pushed", async () => {
+  const h = harness({ ticket: FILED });
+
+  await h.deliver(payload([alert({ labels: ALONGSIDE_LABELS })], "am-s"));
+
+  assert.equal(h.fixes.length, 1);
+  assert.equal(h.fixes[0].alert.labels.sentinel_action, "restart_skupper_controller");
+  assert.deepEqual(h.fixes[0].ticket, FILED);
+  assert.equal(h.pushes.length, 1);
+  assert.equal(h.remediated.length, 0, "it is not a stage-1 remediable alert");
+});
+
+test("a fix-alongside alert with no ticket outcome is still handed to the fixer, which refuses it loudly", async () => {
+  const h = harness();
+
+  await h.deliver(payload([alert({ labels: ALONGSIDE_LABELS })], "am-s"));
+
+  assert.equal(h.fixes.length, 1);
+  assert.equal(h.fixes[0].ticket, undefined);
+});
+
+test("an ordinary alert is not handed to the fixer", async () => {
+  const h = harness({ ticket: FILED });
+
+  await h.deliver(payload([alert(HOP_DOWN)], "am-s"));
+
+  assert.equal(h.fixes.length, 0);
+});
+
+
+// -- One issue per group, whichever Alertmanager delivers --------------------------------------
+
+const HOP_KINDS: TicketKinds = new Set([JSON.stringify(["hop", "ticket"])]);
+
+interface CountingJira extends JiraClient {
+  created: string[][];
+  labelled: Map<string, string>;
+  comments: string[];
+}
+
+/** A Jira that finds an issue by its labels, as the real one does. */
+function countingJira(): CountingJira {
+  const labelled = new Map<string, string>();
+  const created: string[][] = [];
+  const comments: string[] = [];
+  return {
+    created,
+    labelled,
+    comments,
+    async search(jql) {
+      const label = /labels = "([^"]+)"/.exec(jql)?.[1] ?? "";
+      const key = labelled.get(label);
+      return key === undefined ? [] : [{ key, summary: "s", done: false }];
+    },
+    async getIssue(key) {
+      return { key, done: false };
+    },
+    async createIssue(issue) {
+      const key = `SDS-${100 + created.length}`;
+      created.push(issue.labels);
+      for (const label of issue.labels) labelled.set(label, key);
+      return key;
+    },
+    async linkTypes() {
+      return ["Relates"];
+    },
+    async linkIssues() {},
+    async addComment(key) {
+      comments.push(key);
+    },
+    browseUrl: (key) => `https://example.atlassian.net/browse/${key}`,
+  };
+}
+
+const GROUP_LABELS = { hop: "skupper_link", data_plane_id: "27", cluster_slug: "alien-hosted-1771536058706", environment: "dev" };
+
+function groupPayload(alerts: AlertmanagerAlert[], from: "am-s" | "am-r"): AlertmanagerPayload {
+  return {
+    ...payload(alerts, from),
+    // As the two Alertmanagers write them: the same group, a different key and receiver
+    groupKey: from === "am-s" ? '{}/{sentinel_route="am-s"}:{hop="skupper_link"}' : '{}:{hop="skupper_link"}',
+    groupLabels: GROUP_LABELS,
+  };
+}
+
+test("two alerts of one group delivered first by different Alertmanagers share one issue", async () => {
+  const jira = countingJira();
+  const records = new Map<string, AlertTicketRecord>();
+  const ticketer = createAlertTicketer({ jira, records, persist: () => {}, loadKinds: async () => HOP_KINDS, callTimeoutMs: 100, budgetMs: 1000, log: () => {} });
+  const h = harness({ ticketer });
+  const first = alert({ ...HOP_DOWN, fingerprint: "aaaaaaaaaaaaaaaa" });
+  const second = alert({ ...HOP_DOWN, fingerprint: "bbbbbbbbbbbbbbbb" });
+
+  await h.deliver(groupPayload([first], "am-s"));
+  h.advance(60_000);
+  await h.deliver(groupPayload([second], "am-r"));
+
+  assert.equal(jira.created.length, 1, "the group's issue is found by its label, not filed again");
+  assert.deepEqual(jira.comments, ["SDS-100"], "and the second alert is recorded on it as a comment");
+  assert.deepEqual(h.pushedTickets.map((t) => (t?.status === "filed" ? t.issueKey : undefined)), ["SDS-100", "SDS-100"]);
+});
+
+// -- A failed filing is retried, and a restart during it loses nothing ------------------------------
+
+test("an alert whose filing failed gets its issue and its fix when it is re-sent, though the session already has it", async () => {
+  const jira = countingJira();
+  let jiraDown = true;
+  const search = jira.search.bind(jira);
+  jira.search = async (jql, max) => {
+    if (jiraDown) throw new Error("Jira search failed with HTTP 503");
+    return search(jql, max);
+  };
+  const records = new Map<string, AlertTicketRecord>();
+  const ticketer = createAlertTicketer({ jira, records, persist: () => {}, loadKinds: async () => HOP_KINDS, callTimeoutMs: 100, budgetMs: 1000, log: () => {} });
+  const h = harness({ ticketer });
+  const fixing = alert({ labels: ALONGSIDE_LABELS });
+
+  await h.deliver(groupPayload([fixing], "am-s"));
+  assert.deepEqual(h.fixes.map((f) => f.ticket?.status), ["failed"], "the fixer is told there is no issue, and refuses");
+  assert.equal(h.pushedTickets[0]?.status, "failed");
+
+  jiraDown = false;
+  h.advance(60_000);
+  const resent = await h.deliver(groupPayload([fixing], "am-r"));
+
+  assert.equal(resent.counts.duplicates, 1, "the session is not pushed the alert again");
+  assert.equal(h.pushes.length, 1);
+  assert.equal(jira.created.length, 1, "the issue is filed on the re-send");
+  assert.deepEqual(h.fixes.map((f) => f.ticket?.status), ["failed", "filed"]);
+  const late = h.fixes[1].ticket;
+  assert.equal(late?.status === "filed" ? late.issueKey : undefined, "SDS-100");
+});
+
+test("a re-sent alert whose group already has its issue costs no Jira call and starts no second fix", async () => {
+  const jira = countingJira();
+  const records = new Map<string, AlertTicketRecord>();
+  const ticketer = createAlertTicketer({ jira, records, persist: () => {}, loadKinds: async () => HOP_KINDS, callTimeoutMs: 100, budgetMs: 1000, log: () => {} });
+  const h = harness({ ticketer });
+  const fixing = alert({ labels: ALONGSIDE_LABELS });
+
+  await h.deliver(groupPayload([fixing], "am-s"));
+  h.advance(60_000);
+  await h.deliver(groupPayload([fixing], "am-r"));
+
+  assert.equal(jira.created.length, 1);
+  assert.equal(h.fixes.length, 1);
+});
+
+test("a restart while the issue is being filed does not turn the alert's retry into a dropped duplicate", async () => {
+  const path = join(mkdtempSync(join(tmpdir(), "alert-delivery-")), "alert-dedupe.json");
+  const clock = Date.parse("2026-10-28T09:00:00Z");
+  let release: () => void = () => {};
+  const slow: AlertTicketer = { ticketFor: () => new Promise((resolve) => (release = () => resolve(undefined))) };
+  const common = { remediate: () => {}, fixAlongside: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
+  const pushedAfter: AlertmanagerAlert[] = [];
+
+  const filing = deliverAlerts(groupPayload([alert(HOP_DOWN)], "am-s"), { ...common, ticketer: slow, dedupe: createAlertDedupe({ path, now: () => clock }), push: async () => {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  // The process dies here: a new one reads the file the old one wrote so far
+  const after = await deliverAlerts(groupPayload([alert(HOP_DOWN)], "am-r"), {
+    ...common,
+    ticketer: NO_TICKETS,
+    dedupe: createAlertDedupe({ path, now: () => clock + 20_000 }),
+    push: async (a) => void pushedAfter.push(...a),
+  });
+  release();
+  await filing;
+
+  assert.equal(after.counts.duplicates, 0);
+  assert.equal(pushedAfter.length, 1, "the retry reaches the session");
+});
+
+test("the claim is on disk once the push is done", async () => {
+  const path = join(mkdtempSync(join(tmpdir(), "alert-delivery-")), "alert-dedupe.json");
+  const clock = Date.parse("2026-10-28T09:00:00Z");
+  const common = { remediate: () => {}, fixAlongside: () => {}, ticketer: NO_TICKETS, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
+
+  await deliverAlerts(groupPayload([alert(HOP_DOWN)], "am-s"), { ...common, dedupe: createAlertDedupe({ path, now: () => clock }), push: async () => {} });
+  const again = await deliverAlerts(groupPayload([alert(HOP_DOWN)], "am-s"), { ...common, dedupe: createAlertDedupe({ path, now: () => clock }), push: async () => {} });
+
+  assert.equal(again.counts.duplicates, 1);
 });

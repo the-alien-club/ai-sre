@@ -377,7 +377,7 @@ channel handles them in code and never hands them to Claude:
   exactly `target=<sentinel_target>`, `fingerprint=<Alertmanager fingerprint>` and
   `incident=none`. Nothing else is chosen: not the action, the target or a node.
 - `sentinel_action` must be in `channels/sentinel-remediation.json` (today
-  `restart_otel_agent_pod` and `restart_otel_collector`); changing that list is a reviewed
+  `restart_otel_agent_pod`, `restart_otel_collector` and `restart_skupper_controller`); changing that list is a reviewed
   MR. `sentinel_target` must be lowercase `/`-separated DNS-label-like segments, and one of
   the values the live job definition enforces for `target`. Anything else is logged and skipped.
 - It runs **once per firing episode** (fingerprint and `startsAt`), whatever the outcome:
@@ -389,6 +389,30 @@ channel handles them in code and never hands them to Claude:
   stage 2 (`Hop down: <hop>`) escalates to a human; the agent does nothing more.
 - Each call to Rundeck times out after 10 s. The execution id is logged to pm2's error log
   (`[sentinel-remediation] started actions/... execution <id>`) and kept in the record.
+
+Since 0.12.0 the same channel also files an **SDS issue at alert creation** and can run a fix
+**alongside** it (`alert-ticket.ts`, `sentinel-remediation.ts`):
+
+- A firing alert that carries a `sentinel_class` and whose (`sentinel_class`, `severity`) is a
+  ticket kind in sentinel's `generated/rundeck/incidents.json` gets ONE SDS issue per
+  Alertmanager group, before it is pushed to the session. It is found by the label
+  `ALERT{<hash of the group identity>}` (the group's labels plus its route's class and severity, the same from AM-S and AM-R; the group's latest issue is found by the recorded key, else by the label, newest first) or created, with the labels
+  `j:<journey_id>`, `t:<cluster_slug>`, `h:<hop>` and `env:<environment>` when the alert has
+  them. The key is in the alert text the session gets (meta `sds_issue`). If filing fails (Jira
+  down, the file unreadable) it is logged with the cause, the alert is still delivered, and the
+  alert text says so (meta `sds_issue_error`). Same account as the Trivy channel (`JIRA_*`); each
+  Jira call times out after 5 s, the whole filing after 15 s. A repeat of the group while its issue is open comments the new episode on it. If its latest issue is closed it is a regression: a NEW issue labelled `regression`, linked (`Relates`) to the closed one and naming it; the closed issue is never reopened or transitioned. A re-sent alert whose group still has no issue (Jira was down) is filed then, and its fix starts. The group → issue record is
+  `data/alert-tickets.json` (safe to delete: the label finds the issue again).
+- The ticket kinds are read from the sentinel clone (`SRE_SENTINEL_DIR`, §4b) on every use, so
+  that clone must be on the VM and kept current (`git pull`); legacy alerts (no `sentinel_class`)
+  are not ticketed.
+- An alert with `sentinel_fix="alongside"` has its `sentinel_action` run on Rundeck with
+  `target`, `fingerprint` and `incident=<the SDS key>`, once per (fingerprint, `startsAt`), only
+  if the action is in `sentinel-remediation.json` (today also `restart_skupper_controller`) and the target
+  passes the checks above. With no issue key the fix does not run. The agent then follows the
+  execution (the job's own timeout plus 2 min, at most 60 min) and comments the outcome on the issue
+  (succeeded, failed at which step, refused by the breaker, with the execution link). A restart
+  in the middle resumes from `data/sentinel-remediations.json`.
 
 Since 0.11.0 the signoz-webhook channel filters what reaches the session (alert-delivery.ts
 lists the order): one push per episode, no resolves, a 10-minute hold on legacy alerts, one

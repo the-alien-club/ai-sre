@@ -95,6 +95,9 @@ const SIGNOZ_ENV = {
   SIGNOZ_WEBHOOK_HOST: "127.0.0.1",
   RUNDECK_URL: "http://10.66.0.1:30440",
   RUNDECK_API_TOKEN: "rundeck-secret",
+  JIRA_BASE_URL: "https://example.atlassian.net",
+  JIRA_USER_EMAIL: "sre@example.com",
+  JIRA_API_TOKEN: "jira-secret",
 };
 
 function startSignoz(env: Record<string, string | undefined>) {
@@ -106,6 +109,17 @@ function startSignoz(env: Record<string, string | undefined>) {
 }
 
 for (const variable of ["RUNDECK_URL", "RUNDECK_API_TOKEN"]) {
+  test(`channels/signoz-webhook.ts refuses to start without ${variable}`, () => {
+    const result = startSignoz({ ...SIGNOZ_ENV, [variable]: undefined });
+
+    assert.notEqual(result.status, 0, "channel must exit non-zero");
+    assert.match(result.stderr, new RegExp(`${variable} is not set`));
+    assert.doesNotMatch(result.stderr, /listening on/);
+  });
+}
+
+// It also files the SDS issue of each ticket-kind alert group, with the Trivy channel's account
+for (const variable of ["JIRA_BASE_URL", "JIRA_USER_EMAIL", "JIRA_API_TOKEN"]) {
   test(`channels/signoz-webhook.ts refuses to start without ${variable}`, () => {
     const result = startSignoz({ ...SIGNOZ_ENV, [variable]: undefined });
 
